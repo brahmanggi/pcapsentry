@@ -5,7 +5,7 @@
 *.exe
 
 # Go
-/vendor/
+# (vendor/ is intentionally committed so the project builds with no network)
 
 # macOS
 .DS_Store

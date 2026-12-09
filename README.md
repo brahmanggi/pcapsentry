@@ -74,6 +74,14 @@ Requires Go 1.25+.
 go build -o pcapsentry ./cmd/pcapsentry
 ```
 
+Dependencies are **vendored** (`vendor/`), so the build needs no network — it
+works on an air-gapped box out of the box (Go auto-uses vendor mode). To prove
+it:
+
+```bash
+GOPROXY=off go build -o pcapsentry ./cmd/pcapsentry
+```
+
 Or run without installing:
 
 ```bash
