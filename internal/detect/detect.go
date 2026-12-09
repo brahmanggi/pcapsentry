@@ -8,6 +8,7 @@ import (
 	"sort"
 	"time"
 
+	"pcapsentry/internal/intel"
 	"pcapsentry/internal/traffic"
 )
 
@@ -99,6 +100,7 @@ const (
 	CatC2      = "c2"      // command-and-control / malware indicators
 	CatAnomaly = "anomaly" // statistical outliers
 	CatDLP     = "dlp"     // secrets / PII sent to or returned by AI services
+	CatIntel   = "intel"   // matches against a known-bad threat-intel feed
 )
 
 // Finding is one thing worth a human's attention. Evidence lines are concrete
@@ -138,7 +140,8 @@ type Config struct {
 	BeaconMinConnections  int   // repeated connections => check periodicity
 	BeaconMaxCV           float64
 	FanOutDistinctHosts   int
-	Redact                bool // mask secrets/PII in body snippets in output
+	Redact                bool        // mask secrets/PII in body snippets in output
+	Intel                 *intel.Feed // optional known-bad feed; nil disables intel matching
 }
 
 // DefaultConfig returns thresholds tuned to flag real behaviour without drowning
@@ -163,6 +166,7 @@ func All(cfg Config) []Detector {
 		&aiDetector{cfg: cfg},
 		&dlpDetector{cfg: cfg},
 		&responseDetector{cfg: cfg},
+		&intelDetector{cfg: cfg},
 		&c2Detector{cfg: cfg},
 		&anomalyDetector{cfg: cfg},
 	}
