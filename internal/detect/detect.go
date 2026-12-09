@@ -98,6 +98,7 @@ const (
 	CatAI      = "ai"      // LLM/AI traffic and abuse
 	CatC2      = "c2"      // command-and-control / malware indicators
 	CatAnomaly = "anomaly" // statistical outliers
+	CatDLP     = "dlp"     // secrets / PII sent to or returned by AI services
 )
 
 // Finding is one thing worth a human's attention. Evidence lines are concrete
@@ -137,6 +138,7 @@ type Config struct {
 	BeaconMinConnections  int   // repeated connections => check periodicity
 	BeaconMaxCV           float64
 	FanOutDistinctHosts   int
+	Redact                bool // mask secrets/PII in body snippets in output
 }
 
 // DefaultConfig returns thresholds tuned to flag real behaviour without drowning
@@ -159,6 +161,8 @@ func All(cfg Config) []Detector {
 	return []Detector{
 		&classicDetector{cfg: cfg},
 		&aiDetector{cfg: cfg},
+		&dlpDetector{cfg: cfg},
+		&responseDetector{cfg: cfg},
 		&c2Detector{cfg: cfg},
 		&anomalyDetector{cfg: cfg},
 	}

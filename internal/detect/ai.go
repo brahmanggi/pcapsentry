@@ -228,7 +228,11 @@ func (d *aiDetector) promptInjection(m *traffic.Model) []Finding {
 				"request: " + truncate(ex.Method+" "+ex.Path, 100),
 			}
 			if ex.ReqBody != "" {
-				f.Evidence = append(f.Evidence, "body snippet: "+truncate(strings.ReplaceAll(ex.ReqBody, "\n", " "), 160))
+				snip := strings.ReplaceAll(ex.ReqBody, "\n", " ")
+				if d.cfg.Redact {
+					snip = redactText(snip)
+				}
+				f.Evidence = append(f.Evidence, "body snippet: "+truncate(snip, 160))
 			}
 			if !ex.Decrypted { // only locatable in a pcap when it was cleartext
 				f.WiresharkFilter = fmt.Sprintf("http contains %q", phrase)

@@ -18,7 +18,7 @@ $ pcapsentry capture.pcap
 pcapsentry  capture.pcap (pcap)
 570 packets · 294 flows · 1 HTTP · 330.8s
 sha256 e1fb9ff759f00d0381264d2d561252ad01529965254698fe3faf9305a463ddd7
-window 2026-12-09 10:00:00 → 2026-12-09 10:05:30 UTC · pcapsentry 0.2.0
+window 2026-12-09 10:00:00 → 2026-12-09 10:05:30 UTC · pcapsentry 0.3.0
 
 Findings: CRITICAL 1  HIGH 8  MEDIUM 2  LOW 2
 
@@ -35,7 +35,8 @@ Findings: CRITICAL 1  HIGH 8  MEDIUM 2  LOW 2
 | Category | Detections |
 |----------|------------|
 | **Classic network attacks** | Port scans (vertical/horizontal), SYN floods / TCP DoS, credential brute force against auth services, ARP spoofing / cache poisoning, DNS tunneling, data exfiltration (large internal→external uploads) |
-| **AI / LLM traffic & abuse** | Traffic to known AI providers (OpenAI, Anthropic, Gemini, Bedrock, Mistral, Groq, and more) via TLS SNI / DNS / HTTP; estimated data volume sent to AI services (possible data leakage); high-volume automated/agent traffic; prompt-injection & jailbreak payloads in request bodies (decrypted log sources, or cleartext HTTP) |
+| **AI / LLM traffic & abuse** | Traffic to known AI providers (OpenAI, Anthropic, Gemini, Bedrock, Mistral, Groq, and more) via TLS SNI / DNS / HTTP; estimated data volume sent to AI services; high-volume automated/agent traffic; prompt-injection & jailbreak payloads in request bodies |
+| **AI data loss & response abuse** (decrypted sources) | Secrets/PII sent **to** an AI service (AWS/GCP/GitHub/Slack/OpenAI keys, private keys, JWTs, SSNs, Luhn-valid cards, emails); jailbreak that **succeeded** (injection + non-refusal response); system-prompt leakage in responses; secrets/PII **returned** by the model |
 | **Malware / C2 indicators** | C2 beaconing (regular, low-jitter callbacks); DGA-like high-entropy domains; frequently-abused TLDs |
 | **Anomaly / heuristics** | Traffic-volume outliers (z-score), high connection fan-out, rarely-used high ports |
 
@@ -97,6 +98,7 @@ pcapsentry [flags] <capture.pcap | log.har | log.jsonl>
   --format string        input format: auto|pcap|har|jsonl  (default "auto")
   --min-severity string  minimum severity to report:
                          info|low|medium|high|critical  (default "info")
+  --redact               mask secrets/PII in request/response body snippets
   --iocs string          also write extracted IOCs as CSV to this path
                          (- for stdout, IOCs only)
   --no-color             disable ANSI colors in terminal output
@@ -152,6 +154,9 @@ go run ./cmd/pcapsentry testdata/sample.pcap
 
 # decrypted proxy log: prompt injection + shadow-AI usage
 go run ./cmd/pcapsentry testdata/sample-proxy.jsonl
+
+# decrypted log with secrets/PII and a successful jailbreak (try --redact)
+go run ./cmd/pcapsentry --redact testdata/sample-dlp.jsonl
 ```
 
 ## How it works
@@ -167,9 +172,10 @@ small interface — with two seams: the **input** (`Source`) and the **analysis*
   of three adapters that all produce a `*traffic.Model`: `pcap` (gopacket + the
   hand-rolled TLS/HTTP parsers), `har`, and `jsonl`.
 - **`internal/detect`** — the analysis seam. One `Detector` interface
-  (`Detect(*traffic.Model) []Finding`) with four adapters: `classic`, `ai`,
-  `c2`, `anomaly`. Thresholds are centralized in `Config`. Add a technique by
-  implementing `Detector` and registering it in `All`.
+  (`Detect(*traffic.Model) []Finding`) with six adapters: `classic`, `ai`,
+  `dlp`, `response`, `c2`, `anomaly`. A shared `sensitive` scanner powers the
+  DLP/response detectors and `--redact`. Thresholds are centralized in `Config`.
+  Add a technique by implementing `Detector` and registering it in `All`.
 - **`internal/report`** — `Terminal` and `JSON` render the same findings two
   ways.
 - **`cmd/pcapsentry`** — wires it together: load → run detectors → filter → render.
@@ -180,8 +186,9 @@ small interface — with two seams: the **input** (`Source`) and the **analysis*
   log source** (HAR/JSONL from a TLS-terminating proxy); from pcap it only sees
   cleartext HTTP. AI *destinations* are still detected via SNI/DNS over HTTPS.
 - Decrypted logs contain secrets and PII — treat them as sensitive, keep them out
-  of version control, and don't share raw captures. (Evidence redaction is a
-  planned Phase 2 addition.)
+  of version control, and don't share raw captures. Reports never print raw
+  secrets (DLP evidence is always masked); pass `--redact` to also scrub
+  secrets/PII from request/response body snippets.
 - Heuristics use fixed thresholds (tunable in `detect.Config`); very small or
   very unusual captures may need adjustment.
 - There is no external threat-intelligence feed; "suspicious domain" is based on
