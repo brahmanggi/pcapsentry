@@ -1,10 +1,14 @@
 # Build output
 /pcapsentry
 /bin/
+/dist/
 *.exe
 
 # Go
 /vendor/
+
+# macOS
+.DS_Store
 
 # Local captures (keep the committed sample fixture)
 *.pcap
