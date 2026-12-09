@@ -18,7 +18,7 @@ $ pcapsentry capture.pcap
 pcapsentry  capture.pcap (pcap)
 570 packets · 294 flows · 1 HTTP · 330.8s
 sha256 e1fb9ff759f00d0381264d2d561252ad01529965254698fe3faf9305a463ddd7
-window 2026-12-09 10:00:00 → 2026-12-09 10:05:30 UTC · pcapsentry 0.3.0
+window 2026-12-09 10:00:00 → 2026-12-09 10:05:30 UTC · pcapsentry 0.4.0
 
 Findings: CRITICAL 1  HIGH 8  MEDIUM 2  LOW 2
 
@@ -39,6 +39,7 @@ Findings: CRITICAL 1  HIGH 8  MEDIUM 2  LOW 2
 | **AI data loss & response abuse** (decrypted sources) | Secrets/PII sent **to** an AI service (AWS/GCP/GitHub/Slack/OpenAI keys, private keys, JWTs, SSNs, Luhn-valid cards, emails); jailbreak that **succeeded** (injection + non-refusal response); system-prompt leakage in responses; secrets/PII **returned** by the model |
 | **Malware / C2 indicators** | C2 beaconing (regular, low-jitter callbacks); DGA-like high-entropy domains; frequently-abused TLDs |
 | **Anomaly / heuristics** | Traffic-volume outliers (z-score), high connection fan-out, rarely-used high ports |
+| **Threat-intel matching** (opt-in) | Observed domains, SNIs, HTTP hosts, and IPs (incl. DNS answers) matched against a local known-bad feed of domains/IPs/CIDRs via `--intel` — offline, air-gap-friendly |
 
 > Detection is heuristic and evidence-based: every finding lists the concrete
 > observations behind it so you can judge it. It flags things worth a look, not
@@ -99,6 +100,8 @@ pcapsentry [flags] <capture.pcap | log.har | log.jsonl>
   --min-severity string  minimum severity to report:
                          info|low|medium|high|critical  (default "info")
   --redact               mask secrets/PII in request/response body snippets
+  --intel string         match observed domains/IPs against local known-bad
+                         feed file(s) (comma-separated paths)
   --iocs string          also write extracted IOCs as CSV to this path
                          (- for stdout, IOCs only)
   --no-color             disable ANSI colors in terminal output
@@ -144,6 +147,59 @@ Log sources leave `Flows`/DNS/ARP empty, so the pcap-only detectors (SYN flood,
 ARP spoof, etc.) simply produce nothing for them — the content and AI-traffic
 detectors do the work instead.
 
+## Handling TLS / encrypted traffic
+
+Most real traffic to AI services is TLS-encrypted, so a plain `.pcap` gives you
+two very different levels of visibility depending on the detector. You do **not**
+always need a proxy — it depends on what you want to catch.
+
+**Works on raw TLS pcap, no decryption needed** — these read only metadata that
+stays in the clear on the wire:
+
+| Detector | What it reads from encrypted traffic |
+|----------|--------------------------------------|
+| `classic` | IPs, ports, TCP flags, DNS queries, ARP — port scans, SYN floods, brute force, DNS tunneling, exfil-by-volume |
+| `c2` | Connection timing & regularity (beaconing), SNI/DNS domains (DGA, abused TLDs) |
+| `anomaly` | Flow volume, connection fan-out, rare high ports |
+| `intel` | Destination IPs, DNS answers, and TLS **SNI** matched against your `--intel` feed |
+| `ai` (destinations) | AI provider endpoints via TLS **SNI** / DNS — detects *that* a host talked to OpenAI/Anthropic/etc., but not what was said |
+
+The TLS **SNI** (server name) in the ClientHello is sent in cleartext, which is
+why destination-level AI detection and domain intel still work on raw pcap.
+(Encrypted ClientHello / ECH would hide the SNI too; then only IP/DNS remain.)
+
+**Needs a decrypted source** — these inspect the HTTP request/response *body*,
+which TLS hides completely:
+
+| Detector | What it needs the body for |
+|----------|----------------------------|
+| `ai` (content) | Prompt-injection / jailbreak payloads in request bodies |
+| `dlp` | Secrets/PII sent **to** an AI service |
+| `response` | Jailbreak success, system-prompt leakage, secrets/PII **returned** by the model |
+
+To feed these detectors, give pcapsentry data that is already decrypted, as
+**HAR** or **JSONL**:
+
+1. **TLS-terminating proxy / LLM gateway** (recommended for DFIR) — point
+   clients at mitmproxy, Burp, Charles, Envoy, LiteLLM, or your internal LLM
+   gateway, and export the exchanges as HAR or JSONL. The proxy, not pcapsentry,
+   does the decryption; pcapsentry just reads the logs. This is auditable and
+   does not require touching the original `.pcap`.
+
+   ```bash
+   pcapsentry proxy.jsonl        # or proxy.har
+   ```
+
+2. **SSLKEYLOGFILE** (when you captured at an endpoint you control) — if the TLS
+   session keys were logged at capture time (set `SSLKEYLOGFILE` before launching
+   the client), decrypt the pcap in Wireshark/`tshark` and export the HTTP
+   objects to HAR, then run pcapsentry on that HAR.
+
+pcapsentry itself never decrypts TLS and holds no private keys — by design, so
+it stays a read-only, deterministic analysis step. Decryption happens upstream
+(proxy or capture host), and the decrypted logs are treated as sensitive input
+(see [Limitations](#limitations)).
+
 ## Try it on the bundled samples
 
 Synthetic fixtures are committed in `testdata/`:
@@ -157,7 +213,24 @@ go run ./cmd/pcapsentry testdata/sample-proxy.jsonl
 
 # decrypted log with secrets/PII and a successful jailbreak (try --redact)
 go run ./cmd/pcapsentry --redact testdata/sample-dlp.jsonl
+
+# match traffic against a local known-bad threat-intel feed (offline)
+go run ./cmd/pcapsentry --intel testdata/intel-feed.txt testdata/sample-dlp.jsonl
 ```
+
+### Threat-intel feed format
+
+`--intel` takes one or more plain-text files (comma-separated). One indicator
+per line; `#` or `;` begins a comment, and the first comma/whitespace field is
+used (so `domain,category,date` feed exports work). Each line is classified
+automatically:
+
+- **domain** — matches the host or any subdomain (`evil.com` matches `api.evil.com`)
+- **IP** — exact match
+- **CIDR** — range match (`198.51.100.0/24`)
+
+URLs are reduced to their host and a leading `*.` wildcard to its apex. See
+[`testdata/intel-feed.txt`](testdata/intel-feed.txt) for an example.
 
 ## How it works
 
@@ -172,10 +245,12 @@ small interface — with two seams: the **input** (`Source`) and the **analysis*
   of three adapters that all produce a `*traffic.Model`: `pcap` (gopacket + the
   hand-rolled TLS/HTTP parsers), `har`, and `jsonl`.
 - **`internal/detect`** — the analysis seam. One `Detector` interface
-  (`Detect(*traffic.Model) []Finding`) with six adapters: `classic`, `ai`,
-  `dlp`, `response`, `c2`, `anomaly`. A shared `sensitive` scanner powers the
-  DLP/response detectors and `--redact`. Thresholds are centralized in `Config`.
-  Add a technique by implementing `Detector` and registering it in `All`.
+  (`Detect(*traffic.Model) []Finding`) with seven adapters: `classic`, `ai`,
+  `dlp`, `response`, `intel`, `c2`, `anomaly`. A shared `sensitive` scanner powers
+  the DLP/response detectors and `--redact`. Thresholds are centralized in
+  `Config`. Add a technique by implementing `Detector` and registering it in `All`.
+- **`internal/intel`** — the optional known-bad feed loader and matcher behind
+  `--intel`; a small, offline, dependency-free module (domain suffix + IP/CIDR).
 - **`internal/report`** — `Terminal` and `JSON` render the same findings two
   ways.
 - **`cmd/pcapsentry`** — wires it together: load → run detectors → filter → render.
@@ -191,8 +266,9 @@ small interface — with two seams: the **input** (`Source`) and the **analysis*
   secrets/PII from request/response body snippets.
 - Heuristics use fixed thresholds (tunable in `detect.Config`); very small or
   very unusual captures may need adjustment.
-- There is no external threat-intelligence feed; "suspicious domain" is based on
-  entropy and TLD heuristics, not a reputation database.
+- Heuristic "suspicious domain" detection is based on entropy and TLD rules, not
+  reputation. For known-bad matching, supply your own local feed with `--intel`;
+  there is no bundled or online reputation database (by design — it stays offline).
 - Flow direction is inferred from the first packet seen, so mid-stream captures
   can misattribute the initiator.
 

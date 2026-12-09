@@ -1,0 +1,16 @@
+# pcapsentry sample threat-intel feed
+# Format: one indicator per line. "#" or ";" begins a comment. The first
+# field is used, so "domain,category,date" feed exports work too. Domains
+# match the host or any subdomain; IPs match exactly; CIDRs match by range.
+
+# Known-bad domains
+evil-c2.example
+bad-domain.test
+
+# IPs and ranges
+203.0.113.10          # matches the server host in testdata/sample-dlp.jsonl
+198.51.100.0/24       ; a whole known-bad /24
+
+# URL and wildcard forms are reduced to a bare host
+http://malware.example/payload.bin
+*.phishing.example

@@ -11,12 +11,15 @@ import (
 	"fmt"
 	"os"
 
+	"strings"
+
 	"pcapsentry/internal/detect"
+	"pcapsentry/internal/intel"
 	"pcapsentry/internal/report"
 	"pcapsentry/internal/source"
 )
 
-const version = "0.3.0"
+const version = "0.4.0"
 
 func main() {
 	report.Version = version
@@ -35,6 +38,7 @@ func run() error {
 		format  string
 		iocPath string
 		redact  bool
+		intelP  string
 	)
 	fs := flag.NewFlagSet("pcapsentry", flag.ContinueOnError)
 	fs.BoolVar(&asJSON, "json", false, "output findings as JSON")
@@ -42,6 +46,7 @@ func run() error {
 	fs.StringVar(&minSev, "min-severity", "info", "minimum severity to report: info|low|medium|high|critical")
 	fs.StringVar(&format, "format", "auto", "input format: auto|pcap|har|jsonl")
 	fs.BoolVar(&redact, "redact", false, "mask secrets/PII in request/response body snippets in output")
+	fs.StringVar(&intelP, "intel", "", "match against local threat-intel feed(s) of known-bad domains/IPs/CIDRs (comma-separated paths)")
 	fs.StringVar(&iocPath, "iocs", "", "also write extracted IOCs as CSV to this path (- for stdout)")
 	fs.StringVar(&outPath, "out", "", "write output to a file instead of stdout")
 	fs.StringVar(&outPath, "o", "", "shorthand for --out")
@@ -74,6 +79,20 @@ func run() error {
 
 	cfg := detect.DefaultConfig()
 	cfg.Redact = redact
+	if intelP != "" {
+		var paths []string
+		for _, p := range strings.Split(intelP, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				paths = append(paths, p)
+			}
+		}
+		feed, err := intel.Load(paths...)
+		if err != nil {
+			return err
+		}
+		cfg.Intel = feed
+		fmt.Fprintf(os.Stderr, "pcapsentry: loaded %d threat-intel indicator(s) from %d file(s)\n", feed.Count(), len(feed.Sources()))
+	}
 	findings := detect.Run(model, cfg)
 	filtered := findings[:0:0]
 	for _, f := range findings {
