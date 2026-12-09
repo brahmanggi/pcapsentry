@@ -5,6 +5,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"time"
 
 	"pcapsentry/internal/netutil"
 	"pcapsentry/internal/traffic"
@@ -33,8 +34,9 @@ func (d *classicDetector) Detect(c *traffic.Model) []Finding {
 // portScans: one source reaching an unusually large set of distinct ports.
 func (d *classicDetector) portScans(c *traffic.Model) []Finding {
 	type agg struct {
-		ports map[uint16]struct{}
-		hosts map[string]struct{}
+		ports       map[uint16]struct{}
+		hosts       map[string]struct{}
+		first, last time.Time
 	}
 	bySrc := map[string]*agg{}
 	for _, f := range c.Flows {
@@ -46,6 +48,7 @@ func (d *classicDetector) portScans(c *traffic.Model) []Finding {
 		}
 		a.ports[f.BPort] = struct{}{}
 		a.hosts[f.BIP.String()] = struct{}{}
+		a.first, a.last = fold(a.first, a.last, f.Start, f.End)
 	}
 	var out []Finding
 	for src, a := range bySrc {
@@ -59,12 +62,16 @@ func (d *classicDetector) portScans(c *traffic.Model) []Finding {
 		f := finding(d.Name(), CatClassic, High,
 			"Port scan",
 			fmt.Sprintf("%s contacted %d distinct destination ports — consistent with a %s port scan.", src, len(a.ports), kind))
+		f.Technique = techScan
 		f.Src = src
+		f.FirstSeen, f.LastSeen = a.first, a.last
 		f.Evidence = []string{
 			fmt.Sprintf("distinct ports: %d", len(a.ports)),
 			fmt.Sprintf("distinct hosts: %d", len(a.hosts)),
 			"sample ports: " + samplePorts(a.ports, 12),
 		}
+		f.WiresharkFilter = fmt.Sprintf("ip.src==%s && tcp.flags.syn==1 && tcp.flags.ack==0", src)
+		f.Indicators = []Indicator{{Type: "ip", Value: src}}
 		f.Recommendation = "Confirm whether this host is an authorized scanner; otherwise block it and review exposed services."
 		out = append(out, f)
 	}
@@ -76,6 +83,9 @@ func (d *classicDetector) synFloods(c *traffic.Model) []Finding {
 	type agg struct {
 		syn, synack int
 		srcs        map[string]struct{}
+		ip          string
+		port        uint16
+		first, last time.Time
 	}
 	byTarget := map[string]*agg{}
 	for _, f := range c.Flows {
@@ -85,12 +95,13 @@ func (d *classicDetector) synFloods(c *traffic.Model) []Finding {
 		key := fmt.Sprintf("%s:%d", f.BIP, f.BPort)
 		a := byTarget[key]
 		if a == nil {
-			a = &agg{srcs: map[string]struct{}{}}
+			a = &agg{srcs: map[string]struct{}{}, ip: f.BIP.String(), port: f.BPort}
 			byTarget[key] = a
 		}
 		a.syn += f.SynCount
 		a.synack += f.SynAckCount
 		a.srcs[f.AIP.String()] = struct{}{}
+		a.first, a.last = fold(a.first, a.last, f.Start, f.End)
 	}
 	var out []Finding
 	for target, a := range byTarget {
@@ -107,12 +118,16 @@ func (d *classicDetector) synFloods(c *traffic.Model) []Finding {
 		f := finding(d.Name(), CatClassic, sev,
 			"SYN flood / TCP DoS",
 			fmt.Sprintf("%s received %d SYNs but only %d SYN-ACKs across %d source(s) — a half-open flood pattern.", target, a.syn, a.synack, len(a.srcs)))
+		f.Technique = techDoS
 		f.Dst = target
+		f.FirstSeen, f.LastSeen = a.first, a.last
 		f.Evidence = []string{
 			fmt.Sprintf("SYN packets: %d", a.syn),
 			fmt.Sprintf("SYN-ACK packets: %d", a.synack),
 			fmt.Sprintf("distinct sources: %d", len(a.srcs)),
 		}
+		f.WiresharkFilter = fmt.Sprintf("tcp.flags.syn==1 && tcp.flags.ack==0 && ip.dst==%s && tcp.dstport==%d", a.ip, a.port)
+		f.Indicators = []Indicator{{Type: "ip", Value: a.ip}}
 		f.Recommendation = "Enable SYN cookies / rate limiting at the target or upstream firewall; if distributed, engage DDoS mitigation."
 		out = append(out, f)
 	}
@@ -125,7 +140,11 @@ func (d *classicDetector) bruteForce(c *traffic.Model) []Finding {
 		src, dst string
 		port     uint16
 	}
-	attempts := map[key]int{}
+	type agg struct {
+		n           int
+		first, last time.Time
+	}
+	attempts := map[key]*agg{}
 	for _, f := range c.Flows {
 		if f.Proto != "TCP" {
 			continue
@@ -133,27 +152,37 @@ func (d *classicDetector) bruteForce(c *traffic.Model) []Finding {
 		if _, ok := authPorts[f.BPort]; !ok {
 			continue
 		}
-		// Count connection attempts (SYNs) as login attempts.
-		n := f.SynCount
+		n := f.SynCount // count connection attempts (SYNs) as login attempts
 		if n == 0 {
 			n = 1
 		}
-		attempts[key{f.AIP.String(), f.BIP.String(), f.BPort}] += n
+		k := key{f.AIP.String(), f.BIP.String(), f.BPort}
+		a := attempts[k]
+		if a == nil {
+			a = &agg{}
+			attempts[k] = a
+		}
+		a.n += n
+		a.first, a.last = fold(a.first, a.last, f.Start, f.End)
 	}
 	var out []Finding
-	for k, n := range attempts {
-		if n < d.cfg.BruteForceMinAttempts {
+	for k, a := range attempts {
+		if a.n < d.cfg.BruteForceMinAttempts {
 			continue
 		}
 		svc := authPorts[k.port]
 		f := finding(d.Name(), CatClassic, High,
 			"Brute-force attempt",
-			fmt.Sprintf("%s made %d connection attempts to %s %s (port %d) — consistent with credential brute forcing.", k.src, n, svc, k.dst, k.port))
+			fmt.Sprintf("%s made %d connection attempts to %s %s (port %d) — consistent with credential brute forcing.", k.src, a.n, svc, k.dst, k.port))
+		f.Technique = techBrute
 		f.Src, f.Dst = k.src, fmt.Sprintf("%s:%d", k.dst, k.port)
+		f.FirstSeen, f.LastSeen = a.first, a.last
 		f.Evidence = []string{
 			fmt.Sprintf("service: %s", svc),
-			fmt.Sprintf("connection attempts: %d", n),
+			fmt.Sprintf("connection attempts: %d", a.n),
 		}
+		f.WiresharkFilter = fmt.Sprintf("ip.src==%s && ip.dst==%s && tcp.dstport==%d", k.src, k.dst, k.port)
+		f.Indicators = []Indicator{{Type: "ip", Value: k.src}}
 		f.Recommendation = "Rate-limit or lock the account/service, enforce MFA, and review auth logs on the target for successful logins."
 		out = append(out, f)
 	}
@@ -162,7 +191,11 @@ func (d *classicDetector) bruteForce(c *traffic.Model) []Finding {
 
 // arpSpoof: one IP advertised with multiple MAC addresses (cache poisoning).
 func (d *classicDetector) arpSpoof(c *traffic.Model) []Finding {
-	ipToMacs := map[string]map[string]int{}
+	type agg struct {
+		macs        map[string]int
+		first, last time.Time
+	}
+	byIP := map[string]*agg{}
 	for _, r := range c.ARP {
 		if r.SenderIP == nil || r.SenderMAC == nil {
 			continue
@@ -171,26 +204,33 @@ func (d *classicDetector) arpSpoof(c *traffic.Model) []Finding {
 		if ip == "0.0.0.0" || ip == "<nil>" {
 			continue
 		}
-		if ipToMacs[ip] == nil {
-			ipToMacs[ip] = map[string]int{}
+		a := byIP[ip]
+		if a == nil {
+			a = &agg{macs: map[string]int{}}
+			byIP[ip] = a
 		}
-		ipToMacs[ip][r.SenderMAC.String()]++
+		a.macs[r.SenderMAC.String()]++
+		a.first, a.last = fold(a.first, a.last, r.Time, r.Time)
 	}
 	var out []Finding
-	for ip, macs := range ipToMacs {
-		if len(macs) < 2 {
+	for ip, a := range byIP {
+		if len(a.macs) < 2 {
 			continue
 		}
 		var ev []string
-		for mac, n := range macs {
+		for mac, n := range a.macs {
 			ev = append(ev, fmt.Sprintf("%s (%d replies)", mac, n))
 		}
 		sort.Strings(ev)
 		f := finding(d.Name(), CatClassic, High,
 			"ARP spoofing / cache poisoning",
-			fmt.Sprintf("IP %s was claimed by %d different MAC addresses — a sign of ARP spoofing / man-in-the-middle.", ip, len(macs)))
+			fmt.Sprintf("IP %s was claimed by %d different MAC addresses — a sign of ARP spoofing / man-in-the-middle.", ip, len(a.macs)))
+		f.Technique = techARP
 		f.Src = ip
+		f.FirstSeen, f.LastSeen = a.first, a.last
 		f.Evidence = ev
+		f.WiresharkFilter = fmt.Sprintf("arp && arp.src.proto_ipv4==%s", ip)
+		f.Indicators = []Indicator{{Type: "ip", Value: ip}}
 		f.Recommendation = "Verify the legitimate MAC for this IP, enable dynamic ARP inspection / port security on switches, and isolate the rogue host."
 		out = append(out, f)
 	}
@@ -200,11 +240,12 @@ func (d *classicDetector) arpSpoof(c *traffic.Model) []Finding {
 // dnsTunnel: a domain receiving many queries with long/high-entropy subdomains.
 func (d *classicDetector) dnsTunnel(c *traffic.Model) []Finding {
 	type agg struct {
-		count      int
-		sumLongest int
-		sumEntropy float64
-		txtOrNull  int
-		sample     string
+		count       int
+		sumLongest  int
+		sumEntropy  float64
+		txtOrNull   int
+		sample      string
+		first, last time.Time
 	}
 	byDomain := map[string]*agg{}
 	for _, q := range c.DNS {
@@ -226,6 +267,7 @@ func (d *classicDetector) dnsTunnel(c *traffic.Model) []Finding {
 		if a.sample == "" {
 			a.sample = q.Name
 		}
+		a.first, a.last = fold(a.first, a.last, q.Time, q.Time)
 	}
 	var out []Finding
 	for dom, a := range byDomain {
@@ -242,7 +284,9 @@ func (d *classicDetector) dnsTunnel(c *traffic.Model) []Finding {
 		f := finding(d.Name(), CatClassic, High,
 			"DNS tunneling",
 			fmt.Sprintf("Domain %s received %d queries with long, high-entropy subdomains — consistent with DNS tunneling / covert exfiltration.", dom, a.count))
+		f.Technique = techDNSC2
 		f.Dst = dom
+		f.FirstSeen, f.LastSeen = a.first, a.last
 		f.Evidence = []string{
 			fmt.Sprintf("queries: %d", a.count),
 			fmt.Sprintf("avg longest label: %.0f chars", avgLongest),
@@ -250,6 +294,8 @@ func (d *classicDetector) dnsTunnel(c *traffic.Model) []Finding {
 			fmt.Sprintf("TXT/NULL ratio: %.0f%%", txtRatio*100),
 			"sample: " + truncate(a.sample, 80),
 		}
+		f.WiresharkFilter = fmt.Sprintf("dns.qry.name contains %q", dom)
+		f.Indicators = []Indicator{{Type: "domain", Value: dom}}
 		f.Recommendation = "Block the domain, inspect the client for malware, and restrict outbound DNS to approved resolvers with monitoring."
 		out = append(out, f)
 	}
@@ -259,14 +305,14 @@ func (d *classicDetector) dnsTunnel(c *traffic.Model) []Finding {
 // exfil: large outbound transfer from an internal host to an external host.
 func (d *classicDetector) exfil(c *traffic.Model) []Finding {
 	type agg struct {
-		out   int64
-		in    int64
-		flows int
+		out, in     int64
+		flows       int
+		internal    string
+		external    string
+		first, last time.Time
 	}
 	byPair := map[string]*agg{}
-	dstIP := map[string]net.IP{}
 	for _, f := range c.Flows {
-		// Determine internal initiator -> external responder.
 		var internal, external net.IP
 		var outBytes, inBytes int64
 		if netutil.IsPrivate(f.AIP) && !netutil.IsPrivate(f.BIP) {
@@ -281,21 +327,20 @@ func (d *classicDetector) exfil(c *traffic.Model) []Finding {
 		key := internal.String() + " -> " + external.String()
 		a := byPair[key]
 		if a == nil {
-			a = &agg{}
+			a = &agg{internal: internal.String(), external: external.String()}
 			byPair[key] = a
-			dstIP[key] = external
 		}
 		a.out += outBytes
 		a.in += inBytes
 		a.flows++
+		a.first, a.last = fold(a.first, a.last, f.Start, f.End)
 	}
 	var out []Finding
-	for key, a := range byPair {
+	for _, a := range byPair {
 		if a.out < d.cfg.ExfilMinBytes {
 			continue
 		}
-		// Upload-dominant transfers are more suspicious than downloads.
-		ratio := float64(a.out) / float64(a.in+1)
+		ratio := float64(a.out) / float64(a.in+1) // upload-dominant is more suspicious
 		sev := Medium
 		if ratio > 3 {
 			sev = High
@@ -303,15 +348,18 @@ func (d *classicDetector) exfil(c *traffic.Model) []Finding {
 		f := finding(d.Name(), CatClassic, sev,
 			"Possible data exfiltration",
 			fmt.Sprintf("%s sent %s outbound to external host %s (received %s back).",
-				strings.Split(key, " -> ")[0], humanBytes(a.out), dstIP[key], humanBytes(a.in)))
-		parts := strings.Split(key, " -> ")
-		f.Src, f.Dst = parts[0], parts[1]
+				a.internal, humanBytes(a.out), a.external, humanBytes(a.in)))
+		f.Technique = techExfil
+		f.Src, f.Dst = a.internal, a.external
+		f.FirstSeen, f.LastSeen = a.first, a.last
 		f.Evidence = []string{
 			fmt.Sprintf("outbound: %s", humanBytes(a.out)),
 			fmt.Sprintf("inbound: %s", humanBytes(a.in)),
 			fmt.Sprintf("upload/download ratio: %.1fx", ratio),
 			fmt.Sprintf("flows: %d", a.flows),
 		}
+		f.WiresharkFilter = fmt.Sprintf("ip.addr==%s && ip.addr==%s", a.internal, a.external)
+		f.Indicators = []Indicator{{Type: "ip", Value: a.external}}
 		f.Recommendation = "Verify the destination and the data transferred; if unexpected, isolate the host and inspect for exfiltration tooling."
 		out = append(out, f)
 	}
@@ -319,6 +367,12 @@ func (d *classicDetector) exfil(c *traffic.Model) []Finding {
 }
 
 // --- small shared helpers ---
+
+// fold widens a [first,last] span to include the start/end of another record.
+func fold(first, last, start, end time.Time) (time.Time, time.Time) {
+	f, l := spanOf(first, last, start, end)
+	return f, l
+}
 
 func samplePorts(set map[uint16]struct{}, n int) string {
 	ports := make([]int, 0, len(set))

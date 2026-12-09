@@ -4,25 +4,34 @@
 package report
 
 import (
+	"encoding/csv"
 	"encoding/json"
 	"fmt"
 	"io"
+	"sort"
 	"time"
 
 	"pcapsentry/internal/detect"
 	"pcapsentry/internal/traffic"
 )
 
+// Version is the tool version, stamped into reports for provenance. Set by main.
+var Version = "dev"
+
 // Summary is the capture + findings overview shared by both output forms.
 type Summary struct {
-	Path        string         `json:"path"`
-	Source      string         `json:"source"`
-	GeneratedAt time.Time      `json:"generated_at"`
-	Packets     int            `json:"packets"`
-	Flows       int            `json:"flows"`
-	Exchanges   int            `json:"http_exchanges"`
-	DurationSec float64        `json:"duration_seconds"`
-	Counts      map[string]int `json:"severity_counts"`
+	Path         string         `json:"path"`
+	Source       string         `json:"source"`
+	SHA256       string         `json:"sha256,omitempty"`
+	Tool         string         `json:"tool"`
+	GeneratedAt  time.Time      `json:"generated_at"`
+	CaptureStart time.Time      `json:"capture_start,omitempty"`
+	CaptureEnd   time.Time      `json:"capture_end,omitempty"`
+	Packets      int            `json:"packets"`
+	Flows        int            `json:"flows"`
+	Exchanges    int            `json:"http_exchanges"`
+	DurationSec  float64        `json:"duration_seconds"`
+	Counts       map[string]int `json:"severity_counts"`
 }
 
 type jsonReport struct {
@@ -36,14 +45,18 @@ func buildSummary(m *traffic.Model, findings []detect.Finding) Summary {
 		counts[f.Severity.String()]++
 	}
 	return Summary{
-		Path:        m.Path,
-		Source:      m.Source,
-		GeneratedAt: time.Now().UTC(),
-		Packets:     m.Packets,
-		Flows:       len(m.Flows),
-		Exchanges:   len(m.Exchanges),
-		DurationSec: m.Duration().Seconds(),
-		Counts:      counts,
+		Path:         m.Path,
+		Source:       m.Source,
+		SHA256:       m.SHA256,
+		Tool:         "pcapsentry " + Version,
+		GeneratedAt:  time.Now().UTC(),
+		CaptureStart: m.Start.UTC(),
+		CaptureEnd:   m.End.UTC(),
+		Packets:      m.Packets,
+		Flows:        len(m.Flows),
+		Exchanges:    len(m.Exchanges),
+		DurationSec:  m.Duration().Seconds(),
+		Counts:       counts,
 	}
 }
 
@@ -88,7 +101,15 @@ func Terminal(w io.Writer, m *traffic.Model, findings []detect.Finding, color bo
 	s := buildSummary(m, findings)
 
 	fmt.Fprintf(w, "%s%spcapsentry%s  %s %s(%s)%s\n", p.bold, p.blue, p.reset, s.Path, p.dim, s.Source, p.reset)
-	fmt.Fprintf(w, "%s%s · %.1fs%s\n\n", p.dim, statLine(s), s.DurationSec, p.reset)
+	fmt.Fprintf(w, "%s%s · %.1fs%s\n", p.dim, statLine(s), s.DurationSec, p.reset)
+	if s.SHA256 != "" {
+		fmt.Fprintf(w, "%ssha256 %s%s\n", p.dim, s.SHA256, p.reset)
+	}
+	if !s.CaptureStart.IsZero() {
+		fmt.Fprintf(w, "%swindow %s → %s UTC · %s%s\n",
+			p.dim, s.CaptureStart.Format("2006-01-02 15:04:05"), s.CaptureEnd.Format("2006-01-02 15:04:05"), s.Tool, p.reset)
+	}
+	fmt.Fprintln(w)
 
 	if len(findings) == 0 {
 		fmt.Fprintf(w, "%sNo findings. Nothing in this input matched the detectors.%s\n", p.dim, p.reset)
@@ -118,9 +139,19 @@ func Terminal(w io.Writer, m *traffic.Model, findings []detect.Finding, color bo
 		if f.Src != "" || f.Dst != "" {
 			fmt.Fprintf(w, "    %ssrc%s %s  %s→%s  %sdst%s %s\n", p.dim, p.reset, orDash(f.Src), p.dim, p.reset, p.dim, p.reset, orDash(f.Dst))
 		}
+		if f.Technique != "" {
+			fmt.Fprintf(w, "    %sATT&CK%s %s\n", p.dim, p.reset, f.Technique)
+		}
+		if !f.FirstSeen.IsZero() {
+			fmt.Fprintf(w, "    %sseen%s %s → %s UTC\n", p.dim, p.reset,
+				f.FirstSeen.UTC().Format("15:04:05"), f.LastSeen.UTC().Format("15:04:05"))
+		}
 		fmt.Fprintf(w, "    %s\n", f.Description)
 		for _, e := range f.Evidence {
 			fmt.Fprintf(w, "      %s·%s %s\n", p.dim, p.reset, e)
+		}
+		if f.WiresharkFilter != "" {
+			fmt.Fprintf(w, "    %sfilter%s %s\n", p.dim, p.reset, f.WiresharkFilter)
 		}
 		if f.Recommendation != "" {
 			fmt.Fprintf(w, "    %s↳ %s%s\n", p.dim, f.Recommendation, p.reset)
@@ -136,6 +167,74 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// IOCs writes the indicators extracted from findings as CSV, one row per unique
+// (type, value), carrying the highest severity and earliest/latest sighting —
+// ready to feed a blocklist, SIEM watchlist, or threat-intel platform.
+func IOCs(w io.Writer, findings []detect.Finding) error {
+	type row struct {
+		typ, val    string
+		sev         detect.Severity
+		detector    string
+		technique   string
+		first, last time.Time
+	}
+	rows := map[string]*row{}
+	for _, f := range findings {
+		for _, ind := range f.Indicators {
+			key := ind.Type + "|" + ind.Value
+			r := rows[key]
+			if r == nil {
+				r = &row{typ: ind.Type, val: ind.Value, sev: f.Severity, detector: f.Detector, technique: f.Technique, first: f.FirstSeen, last: f.LastSeen}
+				rows[key] = r
+			}
+			if f.Severity > r.sev {
+				r.sev, r.detector, r.technique = f.Severity, f.Detector, f.Technique
+			}
+			if !f.FirstSeen.IsZero() && (r.first.IsZero() || f.FirstSeen.Before(r.first)) {
+				r.first = f.FirstSeen
+			}
+			if f.LastSeen.After(r.last) {
+				r.last = f.LastSeen
+			}
+		}
+	}
+	ordered := make([]*row, 0, len(rows))
+	for _, r := range rows {
+		ordered = append(ordered, r)
+	}
+	sort.Slice(ordered, func(i, j int) bool {
+		if ordered[i].sev != ordered[j].sev {
+			return ordered[i].sev > ordered[j].sev
+		}
+		if ordered[i].typ != ordered[j].typ {
+			return ordered[i].typ < ordered[j].typ
+		}
+		return ordered[i].val < ordered[j].val
+	})
+
+	cw := csv.NewWriter(w)
+	defer cw.Flush()
+	if err := cw.Write([]string{"type", "value", "severity", "detector", "attack_technique", "first_seen", "last_seen"}); err != nil {
+		return err
+	}
+	for _, r := range ordered {
+		if err := cw.Write([]string{
+			r.typ, r.val, r.sev.String(), r.detector, r.technique,
+			utcOrEmpty(r.first), utcOrEmpty(r.last),
+		}); err != nil {
+			return err
+		}
+	}
+	return cw.Error()
+}
+
+func utcOrEmpty(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
 }
 
 // statLine summarizes the input volume, adapting to the source: packet captures

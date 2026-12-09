@@ -7,7 +7,10 @@ package source
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 
@@ -60,16 +63,38 @@ func Load(path string, f Format) (*traffic.Model, error) {
 			return nil, err
 		}
 	}
+	var m *traffic.Model
 	switch f {
 	case Pcap:
-		return (&pcapSource{path: path}).Load()
+		m, err = (&pcapSource{path: path}).Load()
 	case HAR:
-		return (&harSource{path: path}).Load()
+		m, err = (&harSource{path: path}).Load()
 	case ProxyJSON:
-		return (&jsonlSource{path: path}).Load()
+		m, err = (&jsonlSource{path: path}).Load()
 	default:
 		return nil, fmt.Errorf("unsupported format %q", f)
 	}
+	if err != nil {
+		return nil, err
+	}
+	// Record the input's SHA-256 for evidence integrity / chain of custody.
+	if sum, herr := hashFile(path); herr == nil {
+		m.SHA256 = sum
+	}
+	return m, nil
+}
+
+func hashFile(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // detectFormat sniffs the first bytes: pcap/pcapng magic numbers, a HAR JSON

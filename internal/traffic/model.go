@@ -13,6 +13,7 @@ import (
 type Model struct {
 	Path      string // input file path, for display
 	Source    string // "pcap" | "har" | "proxy-jsonl"
+	SHA256    string // hex SHA-256 of the input file, for evidence integrity
 	Decrypted bool   // true when request/response bodies are visible
 
 	Start, End time.Time

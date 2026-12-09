@@ -17,12 +17,17 @@ $ pcapsentry capture.pcap
 
 pcapsentry  capture.pcap (pcap)
 570 packets · 294 flows · 1 HTTP · 330.8s
+sha256 e1fb9ff759f00d0381264d2d561252ad01529965254698fe3faf9305a463ddd7
+window 2026-12-09 10:00:00 → 2026-12-09 10:05:30 UTC · pcapsentry 0.2.0
 
 Findings: CRITICAL 1  HIGH 8  MEDIUM 2  LOW 2
 
 [CRITICAL] SYN flood / TCP DoS  (classic)
     src -  →  dst 10.0.0.1:80
+    ATT&CK T1498 Network Denial of Service
+    seen 10:00:00 → 10:00:00 UTC
     10.0.0.1:80 received 160 SYNs but only 0 SYN-ACKs across 50 source(s) …
+    filter tcp.flags.syn==1 && tcp.flags.ack==0 && ip.dst==10.0.0.1 && tcp.dstport==80
 ```
 
 ## What it detects
@@ -37,6 +42,29 @@ Findings: CRITICAL 1  HIGH 8  MEDIUM 2  LOW 2
 > Detection is heuristic and evidence-based: every finding lists the concrete
 > observations behind it so you can judge it. It flags things worth a look, not
 > proven attacks.
+
+## Built for DFIR workflows
+
+The tool is read-only and deterministic, and every report is built to drop
+straight into an incident record:
+
+- **Evidence integrity** — each report stamps the input's **SHA-256**, the tool
+  version, and the capture's UTC time window.
+- **MITRE ATT&CK / ATLAS** — findings carry a technique ID (e.g. `T1046`,
+  `T1498`, `T1110`; `AML.T0051` for LLM prompt injection) for IR reporting.
+- **Timeline** — every finding has first-seen / last-seen timestamps.
+- **Pivot back to the packets** — findings include a ready-to-paste **Wireshark
+  display filter** so an analyst can jump straight to the evidence.
+- **IOC export** — `--iocs` emits a deduplicated CSV of indicators (IPs,
+  domains) with severity, technique, and sighting times, ready for a blocklist,
+  SIEM watchlist, or threat-intel platform.
+
+```
+$ pcapsentry --iocs - capture.pcap
+type,value,severity,detector,attack_technique,first_seen,last_seen
+ip,10.0.0.1,CRITICAL,classic,T1498 Network Denial of Service,2026-12-09T10:00:00Z,...
+ip,198.51.100.77,HIGH,c2,T1071.001 Application Layer Protocol: Web Protocols,...
+```
 
 ## Install / build
 
@@ -61,6 +89,8 @@ pcapsentry [flags] <capture.pcap | log.har | log.jsonl>
   --format string        input format: auto|pcap|har|jsonl  (default "auto")
   --min-severity string  minimum severity to report:
                          info|low|medium|high|critical  (default "info")
+  --iocs string          also write extracted IOCs as CSV to this path
+                         (- for stdout, IOCs only)
   --no-color             disable ANSI colors in terminal output
   -o, --out string       write output to a file instead of stdout
 ```

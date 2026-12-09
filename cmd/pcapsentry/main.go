@@ -16,7 +16,10 @@ import (
 	"pcapsentry/internal/source"
 )
 
+const version = "0.2.0"
+
 func main() {
+	report.Version = version
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "pcapsentry: "+err.Error())
 		os.Exit(1)
@@ -30,12 +33,14 @@ func run() error {
 		minSev  string
 		outPath string
 		format  string
+		iocPath string
 	)
 	fs := flag.NewFlagSet("pcapsentry", flag.ContinueOnError)
 	fs.BoolVar(&asJSON, "json", false, "output findings as JSON")
 	fs.BoolVar(&noColor, "no-color", false, "disable ANSI colors in terminal output")
 	fs.StringVar(&minSev, "min-severity", "info", "minimum severity to report: info|low|medium|high|critical")
 	fs.StringVar(&format, "format", "auto", "input format: auto|pcap|har|jsonl")
+	fs.StringVar(&iocPath, "iocs", "", "also write extracted IOCs as CSV to this path (- for stdout)")
 	fs.StringVar(&outPath, "out", "", "write output to a file instead of stdout")
 	fs.StringVar(&outPath, "o", "", "shorthand for --out")
 	fs.Usage = func() {
@@ -71,6 +76,23 @@ func run() error {
 		if f.Severity >= threshold {
 			filtered = append(filtered, f)
 		}
+	}
+
+	// IOC export. "-" means IOCs only (to stdout); a path writes CSV alongside
+	// the normal report.
+	if iocPath == "-" {
+		return report.IOCs(os.Stdout, filtered)
+	}
+	if iocPath != "" {
+		f, err := os.Create(iocPath)
+		if err != nil {
+			return err
+		}
+		if err := report.IOCs(f, filtered); err != nil {
+			f.Close()
+			return err
+		}
+		f.Close()
 	}
 
 	out := os.Stdout

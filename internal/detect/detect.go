@@ -6,9 +6,48 @@ package detect
 
 import (
 	"sort"
+	"time"
 
 	"pcapsentry/internal/traffic"
 )
+
+// MITRE ATT&CK technique identifiers (and MITRE ATLAS for AI-specific
+// techniques), used to tag findings in the lingua franca of IR reporting.
+const (
+	techScan   = "T1046 Network Service Discovery"
+	techDoS    = "T1498 Network Denial of Service"
+	techBrute  = "T1110 Brute Force"
+	techARP    = "T1557.002 Adversary-in-the-Middle: ARP Cache Poisoning"
+	techDNSC2  = "T1071.004 Application Layer Protocol: DNS"
+	techExfil  = "T1048 Exfiltration Over Alternative Protocol"
+	techWebC2  = "T1071.001 Application Layer Protocol: Web Protocols"
+	techDGA    = "T1568.002 Dynamic Resolution: Domain Generation Algorithms"
+	techAILeak = "T1567 Exfiltration Over Web Service"
+	techPrompt = "AML.T0051 LLM Prompt Injection (MITRE ATLAS)"
+)
+
+// Indicator is an extractable IOC for blocklists / threat-intel pivots.
+type Indicator struct {
+	Type  string `json:"type"` // ip | domain | url
+	Value string `json:"value"`
+}
+
+// spanOf returns the earliest and latest non-zero timestamp, for a finding's
+// first-seen / last-seen timeline fields.
+func spanOf(times ...time.Time) (first, last time.Time) {
+	for _, t := range times {
+		if t.IsZero() {
+			continue
+		}
+		if first.IsZero() || t.Before(first) {
+			first = t
+		}
+		if t.After(last) {
+			last = t
+		}
+	}
+	return first, last
+}
 
 // Severity ranks a finding from informational to critical.
 type Severity int
@@ -64,16 +103,21 @@ const (
 // Finding is one thing worth a human's attention. Evidence lines are concrete
 // observations (IPs, counts, domains) that justify the finding.
 type Finding struct {
-	Detector       string   `json:"detector"`
-	Category       string   `json:"category"`
-	Severity       Severity `json:"-"`
-	SeverityName   string   `json:"severity"`
-	Title          string   `json:"title"`
-	Description    string   `json:"description"`
-	Src            string   `json:"src,omitempty"`
-	Dst            string   `json:"dst,omitempty"`
-	Evidence       []string `json:"evidence,omitempty"`
-	Recommendation string   `json:"recommendation,omitempty"`
+	Detector        string      `json:"detector"`
+	Category        string      `json:"category"`
+	Severity        Severity    `json:"-"`
+	SeverityName    string      `json:"severity"`
+	Title           string      `json:"title"`
+	Description     string      `json:"description"`
+	Technique       string      `json:"attack_technique,omitempty"`
+	Src             string      `json:"src,omitempty"`
+	Dst             string      `json:"dst,omitempty"`
+	FirstSeen       time.Time   `json:"first_seen,omitempty"`
+	LastSeen        time.Time   `json:"last_seen,omitempty"`
+	Evidence        []string    `json:"evidence,omitempty"`
+	WiresharkFilter string      `json:"wireshark_filter,omitempty"`
+	Indicators      []Indicator `json:"indicators,omitempty"`
+	Recommendation  string      `json:"recommendation,omitempty"`
 }
 
 // Detector is the seam. One technique, one method, lots of logic hidden behind.

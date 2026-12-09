@@ -5,6 +5,7 @@ import (
 	"net"
 	"sort"
 	"strings"
+	"time"
 
 	"pcapsentry/internal/netutil"
 	"pcapsentry/internal/traffic"
@@ -81,12 +82,13 @@ func (d *aiDetector) Detect(m *traffic.Model) []Finding {
 // request-body sizes (decrypted log sources).
 func (d *aiDetector) aiTraffic(m *traffic.Model) []Finding {
 	type agg struct {
-		provider  string
-		clients   map[string]struct{}
-		hits      int
-		hostnames map[string]struct{}
-		dstIPs    map[string]struct{}
-		reqBytes  int64 // sum of request-body bytes (log sources)
+		provider    string
+		clients     map[string]struct{}
+		hits        int
+		hostnames   map[string]struct{}
+		dstIPs      map[string]struct{}
+		reqBytes    int64 // sum of request-body bytes (log sources)
+		first, last time.Time
 	}
 	byProvider := map[string]*agg{}
 
@@ -98,9 +100,10 @@ func (d *aiDetector) aiTraffic(m *traffic.Model) []Finding {
 		}
 		return a
 	}
-	note := func(provider, host, clientIP, dstIP string) {
+	note := func(provider, host, clientIP, dstIP string, ts time.Time) {
 		a := get(provider)
 		a.hits++
+		a.first, a.last = fold(a.first, a.last, ts, ts)
 		if clientIP != "" {
 			a.clients[clientIP] = struct{}{}
 		}
@@ -114,7 +117,7 @@ func (d *aiDetector) aiTraffic(m *traffic.Model) []Finding {
 
 	for _, t := range m.TLS {
 		if p, ok := providerFor(t.SNI); ok {
-			note(p, t.SNI, ipStr(t.SrcIP), ipStr(t.DstIP))
+			note(p, t.SNI, ipStr(t.SrcIP), ipStr(t.DstIP), t.Time)
 		}
 	}
 	for _, q := range m.DNS {
@@ -122,12 +125,12 @@ func (d *aiDetector) aiTraffic(m *traffic.Model) []Finding {
 			continue
 		}
 		if p, ok := providerFor(q.Name); ok {
-			note(p, q.Name, ipStr(q.SrcIP), "")
+			note(p, q.Name, ipStr(q.SrcIP), "", q.Time)
 		}
 	}
 	for _, ex := range m.Exchanges {
 		if p, ok := providerFor(ex.Host); ok {
-			note(p, ex.Host, ipStr(ex.Client), ipStr(ex.Server))
+			note(p, ex.Host, ipStr(ex.Client), ipStr(ex.Server), ex.Time)
 			get(p).reqBytes += int64(len(ex.ReqBody))
 		}
 	}
@@ -169,6 +172,10 @@ func (d *aiDetector) aiTraffic(m *traffic.Model) []Finding {
 		}
 		f := finding(d.Name(), CatAI, sev, "AI/LLM service traffic", desc)
 		f.Dst = a.provider
+		f.FirstSeen, f.LastSeen = a.first, a.last
+		if sev >= Medium {
+			f.Technique = techAILeak
+		}
 		f.Evidence = []string{
 			fmt.Sprintf("requests observed: %d", a.hits),
 			fmt.Sprintf("client hosts: %d", len(a.clients)),
@@ -176,6 +183,12 @@ func (d *aiDetector) aiTraffic(m *traffic.Model) []Finding {
 		}
 		if upload > 0 {
 			f.Evidence = append(f.Evidence, fmt.Sprintf("estimated data to provider: %s", humanBytes(upload)))
+		}
+		for _, h := range sortedKeys(a.hostnames) {
+			f.Indicators = append(f.Indicators, Indicator{Type: "domain", Value: h})
+		}
+		if m.Source == "pcap" && len(a.hostnames) > 0 {
+			f.WiresharkFilter = fmt.Sprintf("tls.handshake.extensions_server_name contains %q", sortedKeys(a.hostnames)[0])
 		}
 		f.Recommendation = "Confirm this AI usage is sanctioned and that no secrets/PII are being sent; apply DLP policy to AI endpoints."
 		out = append(out, f)
@@ -207,13 +220,24 @@ func (d *aiDetector) promptInjection(m *traffic.Model) []Finding {
 				"Prompt-injection / jailbreak payload",
 				fmt.Sprintf("A %s request from %s to %s contained a prompt-injection phrase (%q).",
 					visibility, orUnknown(ipStr(ex.Client)), ex.Host, phrase))
+			f.Technique = techPrompt
 			f.Src, f.Dst = ipStr(ex.Client), provider
+			f.FirstSeen, f.LastSeen = ex.Time, ex.Time
 			f.Evidence = []string{
 				"matched phrase: " + phrase,
 				"request: " + truncate(ex.Method+" "+ex.Path, 100),
 			}
 			if ex.ReqBody != "" {
 				f.Evidence = append(f.Evidence, "body snippet: "+truncate(strings.ReplaceAll(ex.ReqBody, "\n", " "), 160))
+			}
+			if !ex.Decrypted { // only locatable in a pcap when it was cleartext
+				f.WiresharkFilter = fmt.Sprintf("http contains %q", phrase)
+			}
+			if ex.Host != "" {
+				f.Indicators = append(f.Indicators, Indicator{Type: "domain", Value: ex.Host})
+			}
+			if ip := ipStr(ex.Client); ip != "" {
+				f.Indicators = append(f.Indicators, Indicator{Type: "ip", Value: ip})
 			}
 			f.Recommendation = "Investigate the source host and the targeted service; add input filtering / prompt-injection defenses to AI-backed endpoints."
 			out = append(out, f)
@@ -245,13 +269,18 @@ func maxInt(a, b int) int {
 }
 
 func joinSet(set map[string]struct{}, n int) string {
+	keys := sortedKeys(set)
+	if len(keys) > n {
+		keys = keys[:n]
+	}
+	return strings.Join(keys, ", ")
+}
+
+func sortedKeys(set map[string]struct{}) []string {
 	keys := make([]string, 0, len(set))
 	for k := range set {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-	if len(keys) > n {
-		keys = keys[:n]
-	}
-	return strings.Join(keys, ", ")
+	return keys
 }

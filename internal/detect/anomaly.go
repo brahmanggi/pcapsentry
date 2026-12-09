@@ -56,11 +56,13 @@ func (d *anomalyDetector) volumeOutliers(c *traffic.Model) []Finding {
 				f.AIP, f.APort, f.BIP, f.BPort, humanBytes(f.Bytes), z))
 		fn.Src = fmt.Sprintf("%s:%d", f.AIP, f.APort)
 		fn.Dst = fmt.Sprintf("%s:%d", f.BIP, f.BPort)
+		fn.FirstSeen, fn.LastSeen = f.Start, f.End
 		fn.Evidence = []string{
 			fmt.Sprintf("flow bytes: %s", humanBytes(f.Bytes)),
 			fmt.Sprintf("capture mean flow: %s", humanBytes(int64(mean))),
 			fmt.Sprintf("z-score: %.1f", z),
 		}
+		fn.WiresharkFilter = fmt.Sprintf("ip.addr==%s && ip.addr==%s", f.AIP, f.BIP)
 		fn.Recommendation = "Confirm this large transfer is expected; unexpected bulk transfers can indicate exfiltration or misconfiguration."
 		out = append(out, fn)
 	}
@@ -93,6 +95,8 @@ func (d *anomalyDetector) fanOut(c *traffic.Model) []Finding {
 			fmt.Sprintf("%s initiated connections to %d distinct hosts — unusually high fan-out (sweep, worm, or scanner).", src, len(dsts)))
 		f.Src = src
 		f.Evidence = []string{fmt.Sprintf("distinct destination hosts: %d", len(dsts))}
+		f.WiresharkFilter = fmt.Sprintf("ip.src==%s", src)
+		f.Indicators = []Indicator{{Type: "ip", Value: src}}
 		f.Recommendation = "Determine whether this host is a legitimate scanner/proxy; if not, isolate and inspect it."
 		out = append(out, f)
 	}
