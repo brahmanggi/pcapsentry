@@ -9,16 +9,18 @@ import (
 	"io"
 	"time"
 
-	"pcapsentry/internal/capture"
 	"pcapsentry/internal/detect"
+	"pcapsentry/internal/traffic"
 )
 
 // Summary is the capture + findings overview shared by both output forms.
 type Summary struct {
 	Path        string         `json:"path"`
+	Source      string         `json:"source"`
 	GeneratedAt time.Time      `json:"generated_at"`
 	Packets     int            `json:"packets"`
 	Flows       int            `json:"flows"`
+	Exchanges   int            `json:"http_exchanges"`
 	DurationSec float64        `json:"duration_seconds"`
 	Counts      map[string]int `json:"severity_counts"`
 }
@@ -28,26 +30,28 @@ type jsonReport struct {
 	Findings []detect.Finding `json:"findings"`
 }
 
-func buildSummary(c *capture.Capture, findings []detect.Finding) Summary {
+func buildSummary(m *traffic.Model, findings []detect.Finding) Summary {
 	counts := map[string]int{}
 	for _, f := range findings {
 		counts[f.Severity.String()]++
 	}
 	return Summary{
-		Path:        c.Path,
+		Path:        m.Path,
+		Source:      m.Source,
 		GeneratedAt: time.Now().UTC(),
-		Packets:     c.Packets,
-		Flows:       len(c.Flows),
-		DurationSec: c.Duration().Seconds(),
+		Packets:     m.Packets,
+		Flows:       len(m.Flows),
+		Exchanges:   len(m.Exchanges),
+		DurationSec: m.Duration().Seconds(),
 		Counts:      counts,
 	}
 }
 
 // JSON writes a machine-readable report.
-func JSON(w io.Writer, c *capture.Capture, findings []detect.Finding) error {
+func JSON(w io.Writer, m *traffic.Model, findings []detect.Finding) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	return enc.Encode(jsonReport{Summary: buildSummary(c, findings), Findings: findings})
+	return enc.Encode(jsonReport{Summary: buildSummary(m, findings), Findings: findings})
 }
 
 // ANSI colour codes, suppressed when color is false.
@@ -79,16 +83,15 @@ func (p palette) sevColor(s detect.Severity) string {
 }
 
 // Terminal writes a human-readable report. color toggles ANSI styling.
-func Terminal(w io.Writer, c *capture.Capture, findings []detect.Finding, color bool) {
+func Terminal(w io.Writer, m *traffic.Model, findings []detect.Finding, color bool) {
 	p := newPalette(color)
-	s := buildSummary(c, findings)
+	s := buildSummary(m, findings)
 
-	fmt.Fprintf(w, "%s%spcapsentry%s  %s\n", p.bold, p.blue, p.reset, c.Path)
-	fmt.Fprintf(w, "%s%d packets · %d flows · %.1fs capture%s\n\n",
-		p.dim, s.Packets, s.Flows, s.DurationSec, p.reset)
+	fmt.Fprintf(w, "%s%spcapsentry%s  %s %s(%s)%s\n", p.bold, p.blue, p.reset, s.Path, p.dim, s.Source, p.reset)
+	fmt.Fprintf(w, "%s%s · %.1fs%s\n\n", p.dim, statLine(s), s.DurationSec, p.reset)
 
 	if len(findings) == 0 {
-		fmt.Fprintf(w, "%sNo findings. Nothing in this capture matched the detectors.%s\n", p.dim, p.reset)
+		fmt.Fprintf(w, "%sNo findings. Nothing in this input matched the detectors.%s\n", p.dim, p.reset)
 		return
 	}
 
@@ -133,4 +136,17 @@ func orDash(s string) string {
 		return "-"
 	}
 	return s
+}
+
+// statLine summarizes the input volume, adapting to the source: packet captures
+// report packets/flows, log sources report HTTP exchanges.
+func statLine(s Summary) string {
+	if s.Packets > 0 {
+		base := fmt.Sprintf("%d packets · %d flows", s.Packets, s.Flows)
+		if s.Exchanges > 0 {
+			base += fmt.Sprintf(" · %d HTTP", s.Exchanges)
+		}
+		return base
+	}
+	return fmt.Sprintf("%d HTTP exchanges", s.Exchanges)
 }

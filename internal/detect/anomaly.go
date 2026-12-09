@@ -5,7 +5,7 @@ import (
 	"math"
 	"sort"
 
-	"pcapsentry/internal/capture"
+	"pcapsentry/internal/traffic"
 )
 
 type anomalyDetector struct{ cfg Config }
@@ -20,7 +20,7 @@ var commonPorts = map[uint16]struct{}{
 	8080: {}, 8443: {}, 8000: {}, 53531: {},
 }
 
-func (d *anomalyDetector) Detect(c *capture.Capture) []Finding {
+func (d *anomalyDetector) Detect(c *traffic.Model) []Finding {
 	var out []Finding
 	out = append(out, d.volumeOutliers(c)...)
 	out = append(out, d.fanOut(c)...)
@@ -30,7 +30,7 @@ func (d *anomalyDetector) Detect(c *capture.Capture) []Finding {
 
 // volumeOutliers flags flows whose byte count is a strong statistical outlier
 // (> mean + 3*stddev) relative to the whole capture.
-func (d *anomalyDetector) volumeOutliers(c *capture.Capture) []Finding {
+func (d *anomalyDetector) volumeOutliers(c *traffic.Model) []Finding {
 	if len(c.Flows) < 20 {
 		return nil // too few flows for the statistic to mean anything
 	}
@@ -74,7 +74,7 @@ func (d *anomalyDetector) volumeOutliers(c *capture.Capture) []Finding {
 
 // fanOut flags a single source talking to an unusually large number of distinct
 // destination hosts (worm/scan/sweep behaviour).
-func (d *anomalyDetector) fanOut(c *capture.Capture) []Finding {
+func (d *anomalyDetector) fanOut(c *traffic.Model) []Finding {
 	hosts := map[string]map[string]struct{}{}
 	for _, f := range c.Flows {
 		src := f.AIP.String()
@@ -101,7 +101,7 @@ func (d *anomalyDetector) fanOut(c *capture.Capture) []Finding {
 
 // rarePorts reports the set of non-standard high ports seen only a handful of
 // times — a low-signal hint worth a glance, emitted as a single INFO finding.
-func (d *anomalyDetector) rarePorts(c *capture.Capture) []Finding {
+func (d *anomalyDetector) rarePorts(c *traffic.Model) []Finding {
 	counts := map[uint16]int{}
 	for _, f := range c.Flows {
 		p := f.BPort

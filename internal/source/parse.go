@@ -1,49 +1,39 @@
-package capture
+package source
 
 import (
 	"strings"
+
+	"pcapsentry/internal/traffic"
 )
 
-// parseClientHelloSNI extracts the Server Name Indication from a TLS
-// ClientHello carried in a TCP payload. It returns ("", false) for anything
-// that isn't a ClientHello with an SNI extension. The parser is bounds-checked
-// throughout: malformed or truncated records simply yield no SNI.
+// parseClientHelloSNI extracts the SNI from a TLS ClientHello in a TCP payload.
+// It is bounds-checked throughout: malformed or truncated records yield no SNI.
 func parseClientHelloSNI(b []byte) (string, bool) {
-	// TLS record header: type(1)=22 handshake, version(2), length(2).
-	if len(b) < 43 || b[0] != 0x16 {
+	if len(b) < 43 || b[0] != 0x16 { // handshake record
 		return "", false
 	}
-	// Handshake header: type(1)=1 ClientHello, length(3).
 	rec := b[5:]
-	if len(rec) < 4 || rec[0] != 0x01 {
+	if len(rec) < 4 || rec[0] != 0x01 { // ClientHello
 		return "", false
 	}
 	hs := rec[4:]
 	pos := 0
-	// client version(2) + random(32)
-	if len(hs) < pos+34 {
+	if len(hs) < pos+34 { // client_version(2) + random(32)
 		return "", false
 	}
 	pos += 34
-	// session id
 	if len(hs) < pos+1 {
 		return "", false
 	}
-	sidLen := int(hs[pos])
-	pos += 1 + sidLen
-	// cipher suites
+	pos += 1 + int(hs[pos]) // session id
 	if len(hs) < pos+2 {
 		return "", false
 	}
-	csLen := int(hs[pos])<<8 | int(hs[pos+1])
-	pos += 2 + csLen
-	// compression methods
+	pos += 2 + (int(hs[pos])<<8 | int(hs[pos+1])) // cipher suites
 	if len(hs) < pos+1 {
 		return "", false
 	}
-	cmLen := int(hs[pos])
-	pos += 1 + cmLen
-	// extensions
+	pos += 1 + int(hs[pos]) // compression methods
 	if len(hs) < pos+2 {
 		return "", false
 	}
@@ -65,7 +55,6 @@ func parseClientHelloSNI(b []byte) (string, bool) {
 			if len(ext) < 5 {
 				return "", false
 			}
-			// server_name_list length(2), name_type(1)=0 host_name, name length(2)
 			nameLen := int(ext[3])<<8 | int(ext[4])
 			if 5+nameLen > len(ext) {
 				return "", false
@@ -80,18 +69,18 @@ func parseClientHelloSNI(b []byte) (string, bool) {
 var httpMethods = []string{"GET ", "POST ", "PUT ", "DELETE ", "HEAD ", "OPTIONS ", "PATCH ", "CONNECT ", "TRACE "}
 
 // parseHTTPRequest recognises a cleartext HTTP/1.x request at the start of a TCP
-// payload and extracts the request line, Host, User-Agent, and a body snippet.
-func parseHTTPRequest(b []byte) (HTTPRequest, bool) {
+// payload and returns it as a request-only HTTPExchange (Decrypted=false).
+func parseHTTPRequest(b []byte) (traffic.HTTPExchange, bool) {
 	s := string(b)
 	isHTTP := false
-	for _, m := range httpMethods {
-		if strings.HasPrefix(s, m) {
+	for _, mth := range httpMethods {
+		if strings.HasPrefix(s, mth) {
 			isHTTP = true
 			break
 		}
 	}
 	if !isHTTP {
-		return HTTPRequest{}, false
+		return traffic.HTTPExchange{}, false
 	}
 
 	headerPart := s
@@ -102,25 +91,37 @@ func parseHTTPRequest(b []byte) (HTTPRequest, bool) {
 	}
 	lines := strings.Split(headerPart, "\r\n")
 	if len(lines) == 0 {
-		return HTTPRequest{}, false
+		return traffic.HTTPExchange{}, false
 	}
 	reqLine := strings.Fields(lines[0])
 	if len(reqLine) < 2 {
-		return HTTPRequest{}, false
+		return traffic.HTTPExchange{}, false
 	}
-	req := HTTPRequest{Method: reqLine[0], Path: reqLine[1]}
+	ex := traffic.HTTPExchange{Method: reqLine[0], Path: reqLine[1], ReqHeaders: map[string]string{}}
 	for _, line := range lines[1:] {
-		lower := strings.ToLower(line)
-		switch {
-		case strings.HasPrefix(lower, "host:"):
-			req.Host = strings.TrimSpace(line[len("host:"):])
-		case strings.HasPrefix(lower, "user-agent:"):
-			req.UserAgent = strings.TrimSpace(line[len("user-agent:"):])
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		k, v = strings.TrimSpace(k), strings.TrimSpace(v)
+		ex.ReqHeaders[canonHeader(k)] = v
+		if strings.EqualFold(k, "host") {
+			ex.Host = v
 		}
 	}
-	if len(body) > 512 {
-		body = body[:512]
+	if len(body) > 2048 {
+		body = body[:2048]
 	}
-	req.Body = body
-	return req, true
+	ex.ReqBody = body
+	return ex, true
+}
+
+func canonHeader(k string) string {
+	parts := strings.Split(strings.ToLower(k), "-")
+	for i, p := range parts {
+		if p != "" {
+			parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		}
+	}
+	return strings.Join(parts, "-")
 }

@@ -1,7 +1,9 @@
-// Command pcapsentry analyzes a pcap/pcapng capture for signs of AI-service
-// abuse and other cyberattacks (scans, floods, brute force, ARP spoofing, DNS
-// tunneling, exfiltration, C2 beaconing, DGA domains, and statistical
-// anomalies), then prints a report to the terminal or as JSON.
+// Command pcapsentry analyzes a pcap/pcapng capture — or a decrypted HTTP log
+// from a TLS-terminating proxy / LLM gateway (HAR or JSONL) — for signs of
+// AI-service abuse and other cyberattacks (scans, floods, brute force, ARP
+// spoofing, DNS tunneling, exfiltration, prompt injection, C2 beaconing, DGA
+// domains, and statistical anomalies), then prints a report to the terminal or
+// as JSON.
 package main
 
 import (
@@ -9,9 +11,9 @@ import (
 	"fmt"
 	"os"
 
-	"pcapsentry/internal/capture"
 	"pcapsentry/internal/detect"
 	"pcapsentry/internal/report"
+	"pcapsentry/internal/source"
 )
 
 func main() {
@@ -27,15 +29,17 @@ func run() error {
 		noColor bool
 		minSev  string
 		outPath string
+		format  string
 	)
 	fs := flag.NewFlagSet("pcapsentry", flag.ContinueOnError)
 	fs.BoolVar(&asJSON, "json", false, "output findings as JSON")
 	fs.BoolVar(&noColor, "no-color", false, "disable ANSI colors in terminal output")
 	fs.StringVar(&minSev, "min-severity", "info", "minimum severity to report: info|low|medium|high|critical")
+	fs.StringVar(&format, "format", "auto", "input format: auto|pcap|har|jsonl")
 	fs.StringVar(&outPath, "out", "", "write output to a file instead of stdout")
 	fs.StringVar(&outPath, "o", "", "shorthand for --out")
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: pcapsentry [flags] <capture.pcap>\n\nFlags:\n")
+		fmt.Fprintf(os.Stderr, "Usage: pcapsentry [flags] <capture.pcap | log.har | log.jsonl>\n\nFlags:\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(os.Args[1:]); err != nil {
@@ -43,7 +47,7 @@ func run() error {
 	}
 	if fs.NArg() != 1 {
 		fs.Usage()
-		return fmt.Errorf("expected exactly one capture file argument")
+		return fmt.Errorf("expected exactly one input file argument")
 	}
 	path := fs.Arg(0)
 
@@ -51,16 +55,17 @@ func run() error {
 	if !ok {
 		return fmt.Errorf("invalid --min-severity %q", minSev)
 	}
-
-	if err := capture.ReadDirCheck(path); err != nil {
-		return err
+	fmtSel, ok := source.ParseFormat(format)
+	if !ok {
+		return fmt.Errorf("invalid --format %q", format)
 	}
-	capt, err := capture.Load(path)
+
+	model, err := source.Load(path, fmtSel)
 	if err != nil {
 		return err
 	}
 
-	findings := detect.Run(capt, detect.DefaultConfig())
+	findings := detect.Run(model, detect.DefaultConfig())
 	filtered := findings[:0:0]
 	for _, f := range findings {
 		if f.Severity >= threshold {
@@ -79,10 +84,10 @@ func run() error {
 	}
 
 	if asJSON {
-		return report.JSON(out, capt, filtered)
+		return report.JSON(out, model, filtered)
 	}
 	color := !noColor && outPath == "" && isTerminal(out)
-	report.Terminal(out, capt, filtered, color)
+	report.Terminal(out, model, filtered, color)
 	return nil
 }
 

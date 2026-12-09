@@ -1,22 +1,26 @@
 # pcapsentry
 
-A small, dependency-light CLI that analyzes a `.pcap` / `.pcapng` capture for
-signs of **AI-service abuse** and other **cyberattacks**, then prints a report
-to the terminal or as JSON.
+A small, dependency-light CLI that analyzes network traffic for signs of
+**AI-service abuse** and other **cyberattacks**, then prints a report to the
+terminal or as JSON.
 
-It reads capture files in **pure Go** (no `libpcap` / CGO required) using
-[`gopacket`](https://github.com/gopacket/gopacket), so it builds into a single
-static binary.
+It reads two kinds of input:
+
+- **pcap / pcapng captures** — parsed in **pure Go** (no `libpcap` / CGO) via
+  [`gopacket`](https://github.com/gopacket/gopacket).
+- **decrypted HTTP logs** from a TLS-terminating proxy or LLM gateway, as
+  **HAR** or **JSONL**. Because TLS hides prompt content on the wire, this is how
+  the prompt-injection and data-to-AI detectors actually see what was sent.
 
 ```
 $ pcapsentry capture.pcap
 
-pcapsentry  capture.pcap
-570 packets · 294 flows · 330.8s capture
+pcapsentry  capture.pcap (pcap)
+570 packets · 294 flows · 1 HTTP · 330.8s
 
 Findings: CRITICAL 1  HIGH 8  MEDIUM 2  LOW 2
 
-[CRITICAL] SYN flood / TCP DoS  (classic/classic)
+[CRITICAL] SYN flood / TCP DoS  (classic)
     src -  →  dst 10.0.0.1:80
     10.0.0.1:80 received 160 SYNs but only 0 SYN-ACKs across 50 source(s) …
 ```
@@ -26,7 +30,7 @@ Findings: CRITICAL 1  HIGH 8  MEDIUM 2  LOW 2
 | Category | Detections |
 |----------|------------|
 | **Classic network attacks** | Port scans (vertical/horizontal), SYN floods / TCP DoS, credential brute force against auth services, ARP spoofing / cache poisoning, DNS tunneling, data exfiltration (large internal→external uploads) |
-| **AI / LLM traffic & abuse** | Traffic to known AI providers (OpenAI, Anthropic, Gemini, Bedrock, Mistral, Groq, and more) via TLS SNI / DNS / HTTP; estimated data volume sent to AI services (possible data leakage); high-volume automated/agent traffic; prompt-injection & jailbreak payloads in cleartext requests |
+| **AI / LLM traffic & abuse** | Traffic to known AI providers (OpenAI, Anthropic, Gemini, Bedrock, Mistral, Groq, and more) via TLS SNI / DNS / HTTP; estimated data volume sent to AI services (possible data leakage); high-volume automated/agent traffic; prompt-injection & jailbreak payloads in request bodies (decrypted log sources, or cleartext HTTP) |
 | **Malware / C2 indicators** | C2 beaconing (regular, low-jitter callbacks); DGA-like high-entropy domains; frequently-abused TLDs |
 | **Anomaly / heuristics** | Traffic-volume outliers (z-score), high connection fan-out, rarely-used high ports |
 
@@ -51,9 +55,10 @@ go run ./cmd/pcapsentry capture.pcap
 ## Usage
 
 ```
-pcapsentry [flags] <capture.pcap>
+pcapsentry [flags] <capture.pcap | log.har | log.jsonl>
 
   --json                 output findings as JSON
+  --format string        input format: auto|pcap|har|jsonl  (default "auto")
   --min-severity string  minimum severity to report:
                          info|low|medium|high|critical  (default "info")
   --no-color             disable ANSI colors in terminal output
@@ -63,8 +68,11 @@ pcapsentry [flags] <capture.pcap>
 Examples:
 
 ```bash
-# Human-readable report
+# Packet capture (format auto-detected)
 pcapsentry traffic.pcapng
+
+# Decrypted proxy / LLM-gateway log — enables prompt-injection detection
+pcapsentry proxy.jsonl
 
 # Only high-severity and above
 pcapsentry --min-severity high traffic.pcapng
@@ -73,27 +81,56 @@ pcapsentry --min-severity high traffic.pcapng
 pcapsentry --json -o findings.json traffic.pcapng
 ```
 
-## Try it on the bundled sample
+## Input formats
 
-A synthetic capture that triggers every detector is committed at
-`testdata/sample.pcap` (regenerate it with `go run ./cmd/gen-sample`):
+Format is auto-detected from the file (magic numbers for pcap/pcapng, a `"log"`
+envelope for HAR, JSON objects otherwise); override with `--format`.
+
+- **pcap / pcapng** — full flow + packet metadata; powers every detector.
+- **HAR 1.2** — exported by browsers, mitmproxy, Charles, Burp. Decrypted
+  request/response bodies.
+- **JSONL** — the minimal schema any proxy/gateway can emit, one JSON object per
+  line (a `json.Decoder` also accepts whitespace-separated or pretty-printed
+  objects). All fields except `host`/`method` are optional:
+
+  ```json
+  {"ts":"2026-12-09T10:00:00Z","client":"10.0.0.9","server":"203.0.113.10",
+   "host":"api.openai.com","method":"POST","path":"/v1/chat/completions",
+   "status":200,"req_headers":{"Authorization":"..."},
+   "req_body":"...","resp_body":"..."}
+  ```
+
+Log sources leave `Flows`/DNS/ARP empty, so the pcap-only detectors (SYN flood,
+ARP spoof, etc.) simply produce nothing for them — the content and AI-traffic
+detectors do the work instead.
+
+## Try it on the bundled samples
+
+Synthetic fixtures are committed in `testdata/`:
 
 ```bash
+# pcap that triggers every packet-level detector (regenerate: go run ./cmd/gen-sample)
 go run ./cmd/pcapsentry testdata/sample.pcap
+
+# decrypted proxy log: prompt injection + shadow-AI usage
+go run ./cmd/pcapsentry testdata/sample-proxy.jsonl
 ```
 
 ## How it works
 
 The code is organized as a few **deep modules** — a lot of behaviour behind a
-small interface:
+small interface — with two seams: the **input** (`Source`) and the **analysis**
+(`Detector`).
 
-- **`internal/capture`** — `Load(path)` parses the whole file once into a
-  read-only model: packets, bidirectional **flows**, DNS queries, TLS **SNI**,
-  and cleartext **HTTP**. All link/network/transport decoding and the hand-rolled
-  TLS ClientHello / HTTP parsers live here; nothing downstream touches raw bytes.
+- **`internal/traffic`** — the source-agnostic read-model (`Model`): packets,
+  bidirectional **flows**, DNS, TLS **SNI**, and HTTP **exchanges** (request +
+  response). Detectors read this and never see raw bytes.
+- **`internal/source`** — the input seam. `Load(path, format)` dispatches to one
+  of three adapters that all produce a `*traffic.Model`: `pcap` (gopacket + the
+  hand-rolled TLS/HTTP parsers), `har`, and `jsonl`.
 - **`internal/detect`** — the analysis seam. One `Detector` interface
-  (`Detect(*Capture) []Finding`) with four adapters: `classic`, `ai`, `c2`,
-  `anomaly`. Thresholds are centralized in `Config`. Add a technique by
+  (`Detect(*traffic.Model) []Finding`) with four adapters: `classic`, `ai`,
+  `c2`, `anomaly`. Thresholds are centralized in `Config`. Add a technique by
   implementing `Detector` and registering it in `All`.
 - **`internal/report`** — `Terminal` and `JSON` render the same findings two
   ways.
@@ -101,9 +138,12 @@ small interface:
 
 ## Limitations
 
-- TLS payloads are encrypted, so AI/prompt-injection content inspection only
-  sees **cleartext HTTP**. AI *destinations* are still detected via SNI/DNS even
-  over HTTPS.
+- TLS payloads are encrypted, so prompt/content inspection needs a **decrypted
+  log source** (HAR/JSONL from a TLS-terminating proxy); from pcap it only sees
+  cleartext HTTP. AI *destinations* are still detected via SNI/DNS over HTTPS.
+- Decrypted logs contain secrets and PII — treat them as sensitive, keep them out
+  of version control, and don't share raw captures. (Evidence redaction is a
+  planned Phase 2 addition.)
 - Heuristics use fixed thresholds (tunable in `detect.Config`); very small or
   very unusual captures may need adjustment.
 - There is no external threat-intelligence feed; "suspicious domain" is based on

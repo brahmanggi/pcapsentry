@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"pcapsentry/internal/capture"
 	"pcapsentry/internal/netutil"
+	"pcapsentry/internal/traffic"
 )
 
 type aiDetector struct{ cfg Config }
@@ -41,7 +41,7 @@ var aiProviders = []struct{ match, name string }{
 	{"elevenlabs.io", "ElevenLabs"},
 }
 
-// injectionPhrases are strings whose presence in a cleartext request suggests a
+// injectionPhrases are strings whose presence in a request suggests a
 // prompt-injection or jailbreak attempt aimed at an LLM-backed service.
 var injectionPhrases = []string{
 	"ignore previous instructions",
@@ -69,31 +69,37 @@ func providerFor(host string) (string, bool) {
 	return "", false
 }
 
-func (d *aiDetector) Detect(c *capture.Capture) []Finding {
+func (d *aiDetector) Detect(m *traffic.Model) []Finding {
 	var out []Finding
-	out = append(out, d.aiTraffic(c)...)
-	out = append(out, d.promptInjection(c)...)
+	out = append(out, d.aiTraffic(m)...)
+	out = append(out, d.promptInjection(m)...)
 	return out
 }
 
-// aiTraffic correlates SNI / DNS / HTTP hostnames with known AI providers, then
-// joins against flows to estimate how much data left for each provider.
-func (d *aiDetector) aiTraffic(c *capture.Capture) []Finding {
+// aiTraffic correlates SNI / DNS / HTTP hostnames with known AI providers and
+// estimates how much data left for each — from flow bytes (pcap) and from
+// request-body sizes (decrypted log sources).
+func (d *aiDetector) aiTraffic(m *traffic.Model) []Finding {
 	type agg struct {
 		provider  string
 		clients   map[string]struct{}
 		hits      int
 		hostnames map[string]struct{}
 		dstIPs    map[string]struct{}
+		reqBytes  int64 // sum of request-body bytes (log sources)
 	}
 	byProvider := map[string]*agg{}
 
-	note := func(provider, host, clientIP, dstIP string) {
+	get := func(provider string) *agg {
 		a := byProvider[provider]
 		if a == nil {
 			a = &agg{provider: provider, clients: map[string]struct{}{}, hostnames: map[string]struct{}{}, dstIPs: map[string]struct{}{}}
 			byProvider[provider] = a
 		}
+		return a
+	}
+	note := func(provider, host, clientIP, dstIP string) {
+		a := get(provider)
 		a.hits++
 		if clientIP != "" {
 			a.clients[clientIP] = struct{}{}
@@ -106,12 +112,12 @@ func (d *aiDetector) aiTraffic(c *capture.Capture) []Finding {
 		}
 	}
 
-	for _, t := range c.TLS {
+	for _, t := range m.TLS {
 		if p, ok := providerFor(t.SNI); ok {
 			note(p, t.SNI, ipStr(t.SrcIP), ipStr(t.DstIP))
 		}
 	}
-	for _, q := range c.DNS {
+	for _, q := range m.DNS {
 		if q.IsResponse {
 			continue
 		}
@@ -119,18 +125,19 @@ func (d *aiDetector) aiTraffic(c *capture.Capture) []Finding {
 			note(p, q.Name, ipStr(q.SrcIP), "")
 		}
 	}
-	for _, h := range c.HTTP {
-		if p, ok := providerFor(h.Host); ok {
-			note(p, h.Host, ipStr(h.SrcIP), ipStr(h.DstIP))
+	for _, ex := range m.Exchanges {
+		if p, ok := providerFor(ex.Host); ok {
+			note(p, ex.Host, ipStr(ex.Client), ipStr(ex.Server))
+			get(p).reqBytes += int64(len(ex.ReqBody))
 		}
 	}
 	if len(byProvider) == 0 {
 		return nil
 	}
 
-	// Estimate outbound bytes to each provider's resolved dst IPs.
-	outboundTo := map[string]int64{} // dstIP -> outbound bytes from internal hosts
-	for _, f := range c.Flows {
+	// Estimate outbound bytes to each provider's resolved dst IPs (pcap flows).
+	outboundTo := map[string]int64{}
+	for _, f := range m.Flows {
 		if netutil.IsPrivate(f.AIP) && !netutil.IsPrivate(f.BIP) {
 			outboundTo[f.BIP.String()] += f.BytesAtoB
 		} else if netutil.IsPrivate(f.BIP) && !netutil.IsPrivate(f.AIP) {
@@ -144,18 +151,18 @@ func (d *aiDetector) aiTraffic(c *capture.Capture) []Finding {
 		for ip := range a.dstIPs {
 			upload += outboundTo[ip]
 		}
+		if upload == 0 {
+			upload = a.reqBytes // log source: use request-body volume
+		}
 		sev := Info
-		desc := fmt.Sprintf("%d client(s) communicated with %s.", len(a.clients), a.provider)
-		// Escalate when a lot of data is flowing out to the AI service, which
-		// can indicate data leakage via an AI tool.
+		desc := fmt.Sprintf("%d client(s)/request(s) to %s.", maxInt(len(a.clients), 1), a.provider)
 		if upload > 1<<20 {
 			sev = Medium
-			desc = fmt.Sprintf("%d client(s) sent %s of data to %s — review for sensitive-data leakage via AI services.",
-				len(a.clients), humanBytes(upload), a.provider)
+			desc = fmt.Sprintf("%s of request data was sent to %s — review for sensitive-data leakage via AI services.",
+				humanBytes(upload), a.provider)
 		}
-		// Many requests from one client can indicate automated / agentic use.
 		if a.hits >= 100 {
-			if sev < Medium {
+			if sev < Low {
 				sev = Low
 			}
 			desc += fmt.Sprintf(" High request volume (%d) suggests automated/agent traffic.", a.hits)
@@ -168,7 +175,7 @@ func (d *aiDetector) aiTraffic(c *capture.Capture) []Finding {
 			"hostnames: " + truncate(joinSet(a.hostnames, 5), 120),
 		}
 		if upload > 0 {
-			f.Evidence = append(f.Evidence, fmt.Sprintf("estimated outbound to provider: %s", humanBytes(upload)))
+			f.Evidence = append(f.Evidence, fmt.Sprintf("estimated data to provider: %s", humanBytes(upload)))
 		}
 		f.Recommendation = "Confirm this AI usage is sanctioned and that no secrets/PII are being sent; apply DLP policy to AI endpoints."
 		out = append(out, f)
@@ -177,33 +184,40 @@ func (d *aiDetector) aiTraffic(c *capture.Capture) []Finding {
 	return out
 }
 
-// promptInjection scans cleartext HTTP (request lines and bodies) for known
-// prompt-injection / jailbreak phrases.
-func (d *aiDetector) promptInjection(c *capture.Capture) []Finding {
+// promptInjection scans HTTP request paths and bodies for known
+// prompt-injection / jailbreak phrases. With decrypted sources it sees real
+// request bodies; with pcap it only sees cleartext requests.
+func (d *aiDetector) promptInjection(m *traffic.Model) []Finding {
 	var out []Finding
-	for _, h := range c.HTTP {
-		hay := strings.ToLower(h.Path + " " + h.Body)
+	for _, ex := range m.Exchanges {
+		hay := strings.ToLower(ex.Path + " " + ex.ReqBody)
 		for _, phrase := range injectionPhrases {
-			if strings.Contains(hay, phrase) {
-				provider := h.Host
-				if p, ok := providerFor(h.Host); ok {
-					provider = p
-				}
-				f := finding(d.Name(), CatAI, High,
-					"Prompt-injection / jailbreak payload",
-					fmt.Sprintf("A cleartext request from %s to %s contained a prompt-injection phrase (%q).", ipStr(h.SrcIP), h.Host, phrase))
-				f.Src, f.Dst = ipStr(h.SrcIP), provider
-				f.Evidence = []string{
-					"matched phrase: " + phrase,
-					"request: " + truncate(h.Method+" "+h.Path, 100),
-				}
-				if h.Body != "" {
-					f.Evidence = append(f.Evidence, "body snippet: "+truncate(strings.ReplaceAll(h.Body, "\n", " "), 120))
-				}
-				f.Recommendation = "Investigate the source host and the targeted service; add input filtering / prompt-injection defenses to AI-backed endpoints."
-				out = append(out, f)
-				break // one finding per request
+			if !strings.Contains(hay, phrase) {
+				continue
 			}
+			provider := ex.Host
+			if p, ok := providerFor(ex.Host); ok {
+				provider = p
+			}
+			visibility := "cleartext"
+			if ex.Decrypted {
+				visibility = "decrypted"
+			}
+			f := finding(d.Name(), CatAI, High,
+				"Prompt-injection / jailbreak payload",
+				fmt.Sprintf("A %s request from %s to %s contained a prompt-injection phrase (%q).",
+					visibility, orUnknown(ipStr(ex.Client)), ex.Host, phrase))
+			f.Src, f.Dst = ipStr(ex.Client), provider
+			f.Evidence = []string{
+				"matched phrase: " + phrase,
+				"request: " + truncate(ex.Method+" "+ex.Path, 100),
+			}
+			if ex.ReqBody != "" {
+				f.Evidence = append(f.Evidence, "body snippet: "+truncate(strings.ReplaceAll(ex.ReqBody, "\n", " "), 160))
+			}
+			f.Recommendation = "Investigate the source host and the targeted service; add input filtering / prompt-injection defenses to AI-backed endpoints."
+			out = append(out, f)
+			break // one finding per request
 		}
 	}
 	return out
@@ -214,6 +228,20 @@ func ipStr(ip net.IP) string {
 		return ""
 	}
 	return ip.String()
+}
+
+func orUnknown(s string) string {
+	if s == "" {
+		return "an unknown client"
+	}
+	return s
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func joinSet(set map[string]struct{}, n int) string {

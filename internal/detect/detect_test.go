@@ -4,7 +4,7 @@ import (
 	"net"
 	"testing"
 
-	"pcapsentry/internal/capture"
+	"pcapsentry/internal/traffic"
 )
 
 func TestParseSeverityAndOrdering(t *testing.T) {
@@ -39,9 +39,9 @@ func TestMeanCV(t *testing.T) {
 func TestPortScanEndToEnd(t *testing.T) {
 	src := net.ParseIP("10.0.0.5")
 	dst := net.ParseIP("10.0.0.1")
-	c := &capture.Capture{Path: "test", Packets: 25}
+	c := &traffic.Model{Path: "test", Packets: 25}
 	for p := 0; p < 25; p++ {
-		c.Flows = append(c.Flows, &capture.Flow{
+		c.Flows = append(c.Flows, &traffic.Flow{
 			Proto: "TCP", AIP: src, APort: uint16(40000 + p),
 			BIP: dst, BPort: uint16(100 + p), Packets: 1, SynCount: 1,
 		})

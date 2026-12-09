@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
-	"pcapsentry/internal/capture"
 	"pcapsentry/internal/netutil"
+	"pcapsentry/internal/traffic"
 )
 
 type c2Detector struct{ cfg Config }
@@ -21,7 +21,7 @@ var abusedTLDs = map[string]struct{}{
 	"work": {}, "click": {}, "link": {}, "rest": {}, "zip": {}, "mov": {}, "country": {},
 }
 
-func (d *c2Detector) Detect(c *capture.Capture) []Finding {
+func (d *c2Detector) Detect(c *traffic.Model) []Finding {
 	var out []Finding
 	out = append(out, d.beaconing(c)...)
 	out = append(out, d.suspiciousDomains(c)...)
@@ -30,7 +30,7 @@ func (d *c2Detector) Detect(c *capture.Capture) []Finding {
 
 // beaconing: repeated connections to the same destination at regular intervals
 // (low coefficient of variation in inter-arrival times).
-func (d *c2Detector) beaconing(c *capture.Capture) []Finding {
+func (d *c2Detector) beaconing(c *traffic.Model) []Finding {
 	starts := map[string][]time.Time{} // "src -> dst:port" -> flow start times
 	for _, f := range c.Flows {
 		// Only outbound-ish, external destinations are interesting for C2.
@@ -73,7 +73,7 @@ func (d *c2Detector) beaconing(c *capture.Capture) []Finding {
 
 // suspiciousDomains: DGA-like (long, high-entropy) names and abused TLDs seen in
 // DNS queries or TLS SNI.
-func (d *c2Detector) suspiciousDomains(c *capture.Capture) []Finding {
+func (d *c2Detector) suspiciousDomains(c *traffic.Model) []Finding {
 	type hit struct {
 		reasons map[string]struct{}
 		entropy float64

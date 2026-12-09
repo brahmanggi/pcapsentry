@@ -7,7 +7,7 @@ package detect
 import (
 	"sort"
 
-	"pcapsentry/internal/capture"
+	"pcapsentry/internal/traffic"
 )
 
 // Severity ranks a finding from informational to critical.
@@ -55,10 +55,10 @@ func ParseSeverity(s string) (Severity, bool) {
 
 // Category groups findings by the kind of threat.
 const (
-	CatClassic = "classic"   // scans, floods, brute force, ARP spoof, DNS tunnel, exfil
-	CatAI      = "ai"        // LLM/AI traffic and abuse
-	CatC2      = "c2"        // command-and-control / malware indicators
-	CatAnomaly = "anomaly"   // statistical outliers
+	CatClassic = "classic" // scans, floods, brute force, ARP spoof, DNS tunnel, exfil
+	CatAI      = "ai"      // LLM/AI traffic and abuse
+	CatC2      = "c2"      // command-and-control / malware indicators
+	CatAnomaly = "anomaly" // statistical outliers
 )
 
 // Finding is one thing worth a human's attention. Evidence lines are concrete
@@ -79,7 +79,7 @@ type Finding struct {
 // Detector is the seam. One technique, one method, lots of logic hidden behind.
 type Detector interface {
 	Name() string
-	Detect(c *capture.Capture) []Finding
+	Detect(m *traffic.Model) []Finding
 }
 
 // Config holds tunable thresholds so sensitivity can be adjusted without
@@ -120,12 +120,12 @@ func All(cfg Config) []Detector {
 	}
 }
 
-// Run executes every detector against c and returns findings sorted by
+// Run executes every detector against m and returns findings sorted by
 // descending severity (ties broken by detector name) with SeverityName filled.
-func Run(c *capture.Capture, cfg Config) []Finding {
+func Run(m *traffic.Model, cfg Config) []Finding {
 	var out []Finding
 	for _, d := range All(cfg) {
-		for _, f := range d.Detect(c) {
+		for _, f := range d.Detect(m) {
 			f.SeverityName = f.Severity.String()
 			out = append(out, f)
 		}

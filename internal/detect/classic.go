@@ -6,8 +6,8 @@ import (
 	"sort"
 	"strings"
 
-	"pcapsentry/internal/capture"
 	"pcapsentry/internal/netutil"
+	"pcapsentry/internal/traffic"
 )
 
 type classicDetector struct{ cfg Config }
@@ -19,7 +19,7 @@ var authPorts = map[uint16]string{
 	389: "LDAP", 445: "SMB", 1433: "MSSQL", 3306: "MySQL", 3389: "RDP", 5432: "Postgres", 5900: "VNC",
 }
 
-func (d *classicDetector) Detect(c *capture.Capture) []Finding {
+func (d *classicDetector) Detect(c *traffic.Model) []Finding {
 	var out []Finding
 	out = append(out, d.portScans(c)...)
 	out = append(out, d.synFloods(c)...)
@@ -31,7 +31,7 @@ func (d *classicDetector) Detect(c *capture.Capture) []Finding {
 }
 
 // portScans: one source reaching an unusually large set of distinct ports.
-func (d *classicDetector) portScans(c *capture.Capture) []Finding {
+func (d *classicDetector) portScans(c *traffic.Model) []Finding {
 	type agg struct {
 		ports map[uint16]struct{}
 		hosts map[string]struct{}
@@ -72,7 +72,7 @@ func (d *classicDetector) portScans(c *capture.Capture) []Finding {
 }
 
 // synFloods: a target receiving many SYNs with few SYN-ACKs (half-open flood).
-func (d *classicDetector) synFloods(c *capture.Capture) []Finding {
+func (d *classicDetector) synFloods(c *traffic.Model) []Finding {
 	type agg struct {
 		syn, synack int
 		srcs        map[string]struct{}
@@ -120,7 +120,7 @@ func (d *classicDetector) synFloods(c *capture.Capture) []Finding {
 }
 
 // bruteForce: repeated connections from one source to one authentication service.
-func (d *classicDetector) bruteForce(c *capture.Capture) []Finding {
+func (d *classicDetector) bruteForce(c *traffic.Model) []Finding {
 	type key struct {
 		src, dst string
 		port     uint16
@@ -161,7 +161,7 @@ func (d *classicDetector) bruteForce(c *capture.Capture) []Finding {
 }
 
 // arpSpoof: one IP advertised with multiple MAC addresses (cache poisoning).
-func (d *classicDetector) arpSpoof(c *capture.Capture) []Finding {
+func (d *classicDetector) arpSpoof(c *traffic.Model) []Finding {
 	ipToMacs := map[string]map[string]int{}
 	for _, r := range c.ARP {
 		if r.SenderIP == nil || r.SenderMAC == nil {
@@ -198,7 +198,7 @@ func (d *classicDetector) arpSpoof(c *capture.Capture) []Finding {
 }
 
 // dnsTunnel: a domain receiving many queries with long/high-entropy subdomains.
-func (d *classicDetector) dnsTunnel(c *capture.Capture) []Finding {
+func (d *classicDetector) dnsTunnel(c *traffic.Model) []Finding {
 	type agg struct {
 		count      int
 		sumLongest int
@@ -257,7 +257,7 @@ func (d *classicDetector) dnsTunnel(c *capture.Capture) []Finding {
 }
 
 // exfil: large outbound transfer from an internal host to an external host.
-func (d *classicDetector) exfil(c *capture.Capture) []Finding {
+func (d *classicDetector) exfil(c *traffic.Model) []Finding {
 	type agg struct {
 		out   int64
 		in    int64

@@ -229,10 +229,10 @@ func clientHello(sni string) []byte {
 
 	body := []byte{0x03, 0x03} // client_version TLS 1.2
 	body = append(body, make([]byte, 32)...)
-	body = append(body, 0x00)             // session id len
-	body = append(body, 0x00, 0x02)       // cipher suites len
-	body = append(body, 0x13, 0x01)       // one cipher suite
-	body = append(body, 0x01, 0x00)       // compression methods: len 1, null
+	body = append(body, 0x00)       // session id len
+	body = append(body, 0x00, 0x02) // cipher suites len
+	body = append(body, 0x13, 0x01) // one cipher suite
+	body = append(body, 0x01, 0x00) // compression methods: len 1, null
 	body = append(body, u16(len(extensions))...)
 	body = append(body, extensions...)
 

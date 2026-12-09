@@ -1,9 +1,8 @@
-package capture
+package source
 
 import "testing"
 
-// buildHello constructs a minimal TLS ClientHello carrying sni, mirroring what a
-// real client sends, so the parser is exercised end to end.
+// buildHello constructs a minimal TLS ClientHello carrying sni.
 func buildHello(sni string) []byte {
 	u16 := func(n int) []byte { return []byte{byte(n >> 8), byte(n)} }
 	u24 := func(n int) []byte { return []byte{byte(n >> 16), byte(n >> 8), byte(n)} }
@@ -43,15 +42,15 @@ func TestParseClientHelloSNI(t *testing.T) {
 
 func TestParseHTTPRequest(t *testing.T) {
 	raw := "POST /v1/chat HTTP/1.1\r\nHost: chatbot.example.com\r\nUser-Agent: curl/8\r\n\r\nhello=world"
-	req, ok := parseHTTPRequest([]byte(raw))
+	ex, ok := parseHTTPRequest([]byte(raw))
 	if !ok {
 		t.Fatal("expected HTTP request to parse")
 	}
-	if req.Method != "POST" || req.Host != "chatbot.example.com" || req.Path != "/v1/chat" {
-		t.Errorf("bad parse: %+v", req)
+	if ex.Method != "POST" || ex.Host != "chatbot.example.com" || ex.Path != "/v1/chat" {
+		t.Errorf("bad parse: %+v", ex)
 	}
-	if req.UserAgent != "curl/8" || req.Body != "hello=world" {
-		t.Errorf("bad headers/body: %+v", req)
+	if ex.UserAgent() != "curl/8" || ex.ReqBody != "hello=world" {
+		t.Errorf("bad headers/body: %+v", ex)
 	}
 	if _, ok := parseHTTPRequest([]byte{0x16, 0x03, 0x01, 0x00}); ok {
 		t.Error("binary payload should not parse as HTTP")
