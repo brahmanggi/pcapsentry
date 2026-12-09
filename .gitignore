@@ -1,0 +1,12 @@
+# Build output
+/pcapsentry
+/bin/
+*.exe
+
+# Go
+/vendor/
+
+# Local captures (keep the committed sample fixture)
+*.pcap
+*.pcapng
+!testdata/sample.pcap
