@@ -10,6 +10,9 @@
 # macOS
 .DS_Store
 
+# Local Claude guidance (kept locally, not published)
+CLAUDE.md
+
 # Local captures (keep the committed sample fixture)
 *.pcap
 *.pcapng
