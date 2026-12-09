@@ -147,6 +147,59 @@ Log sources leave `Flows`/DNS/ARP empty, so the pcap-only detectors (SYN flood,
 ARP spoof, etc.) simply produce nothing for them — the content and AI-traffic
 detectors do the work instead.
 
+## Handling TLS / encrypted traffic
+
+Most real traffic to AI services is TLS-encrypted, so a plain `.pcap` gives you
+two very different levels of visibility depending on the detector. You do **not**
+always need a proxy — it depends on what you want to catch.
+
+**Works on raw TLS pcap, no decryption needed** — these read only metadata that
+stays in the clear on the wire:
+
+| Detector | What it reads from encrypted traffic |
+|----------|--------------------------------------|
+| `classic` | IPs, ports, TCP flags, DNS queries, ARP — port scans, SYN floods, brute force, DNS tunneling, exfil-by-volume |
+| `c2` | Connection timing & regularity (beaconing), SNI/DNS domains (DGA, abused TLDs) |
+| `anomaly` | Flow volume, connection fan-out, rare high ports |
+| `intel` | Destination IPs, DNS answers, and TLS **SNI** matched against your `--intel` feed |
+| `ai` (destinations) | AI provider endpoints via TLS **SNI** / DNS — detects *that* a host talked to OpenAI/Anthropic/etc., but not what was said |
+
+The TLS **SNI** (server name) in the ClientHello is sent in cleartext, which is
+why destination-level AI detection and domain intel still work on raw pcap.
+(Encrypted ClientHello / ECH would hide the SNI too; then only IP/DNS remain.)
+
+**Needs a decrypted source** — these inspect the HTTP request/response *body*,
+which TLS hides completely:
+
+| Detector | What it needs the body for |
+|----------|----------------------------|
+| `ai` (content) | Prompt-injection / jailbreak payloads in request bodies |
+| `dlp` | Secrets/PII sent **to** an AI service |
+| `response` | Jailbreak success, system-prompt leakage, secrets/PII **returned** by the model |
+
+To feed these detectors, give pcapsentry data that is already decrypted, as
+**HAR** or **JSONL**:
+
+1. **TLS-terminating proxy / LLM gateway** (recommended for DFIR) — point
+   clients at mitmproxy, Burp, Charles, Envoy, LiteLLM, or your internal LLM
+   gateway, and export the exchanges as HAR or JSONL. The proxy, not pcapsentry,
+   does the decryption; pcapsentry just reads the logs. This is auditable and
+   does not require touching the original `.pcap`.
+
+   ```bash
+   pcapsentry proxy.jsonl        # or proxy.har
+   ```
+
+2. **SSLKEYLOGFILE** (when you captured at an endpoint you control) — if the TLS
+   session keys were logged at capture time (set `SSLKEYLOGFILE` before launching
+   the client), decrypt the pcap in Wireshark/`tshark` and export the HTTP
+   objects to HAR, then run pcapsentry on that HAR.
+
+pcapsentry itself never decrypts TLS and holds no private keys — by design, so
+it stays a read-only, deterministic analysis step. Decryption happens upstream
+(proxy or capture host), and the decrypted logs are treated as sensitive input
+(see [Limitations](#limitations)).
+
 ## Try it on the bundled samples
 
 Synthetic fixtures are committed in `testdata/`:
